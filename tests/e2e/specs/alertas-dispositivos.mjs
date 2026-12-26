@@ -3,34 +3,53 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { flujo, irA, dormir } from '../lib/flujo.mjs';
 import { ALCANCE, json } from '../lib/verdad.mjs';
+import { PRESENTACION_ALERTA, presentacionAlerta } from '../../../assets/js/domain/alertas.js';
 
 export function registrar(env) {
   for (const rol of ['admin', 'global', 'salto', 'montevideo']) {
     test(`Alertas (${rol}): conteos, estados y vehículos coinciden con v_alertas`, async () => {
       const a = ALCANCE[rol];
       const filas = json(env, `select x.estado, x.silenciada_hasta, x.tipo, v.patente, x.posicion from public.v_alertas x join public.vehiculos v on v.id = x.vehiculo_id where ${a.veh}`);
-      assert.ok(filas.length > 0, 'el demo debe generar alertas críticas');
-      assert.ok(filas.every(f => f.tipo === 'critico'), 'una sola categoría de alerta: crítico');
+      assert.ok(filas.length > 0, 'el demo debe generar alertas de desgaste límite');
+      // Desde la ola 2 hay varios tipos (límite, dirección, irregular, swap): cada uno tiene su presentación, y el límite está.
+      assert.ok(filas.every(f => Object.hasOwn(PRESENTACION_ALERTA, f.tipo)), 'todo tipo de alerta tiene presentación en la interfaz');
+      assert.ok(filas.some(f => f.tipo === 'limite'), 'el demo debe tener desgaste límite');
       const porEstado = e => filas.filter(f => f.estado === e && !f.silenciada_hasta).length;
       await flujo(env, 'alertas', rol, async p => {
         await irA(p, 'alertas');
         await p.esperar(`/${filas.length} alertas?/.test(document.querySelector('#alert-count').textContent)`, { que: `${filas.length} alertas` });
         const chips = await p.eval(`[...document.querySelectorAll('#alert-chips > *')].map(c => c.innerText.replace(/\\s+/g, ' ').trim())`);
-        assert.deepEqual(chips.map(c => Number(c.replace(/\D/g, ''))), [porEstado('abierta'), porEstado('reconocida'), filas.filter(f => f.silenciada_hasta).length], `chips de estado: ${chips}`);
+        // Cuatro chips: Todas, Abiertas, Reconocidas y Silenciadas. Al entrar, la lista muestra solo las abiertas.
+        assert.deepEqual(chips.map(c => Number(c.replace(/\D/g, ''))), [filas.length, porEstado('abierta'), porEstado('reconocida'), filas.filter(f => f.silenciada_hasta).length], `chips de estado: ${chips}`);
+        const abiertas = filas.filter(f => f.estado === 'abierta' && !f.silenciada_hasta);
+        // Un solo mecanismo de estado (los chips) y sin rojo: el rojo queda para lo crítico.
+        assert.equal(await p.eval(`!document.querySelector('#alert-estado')`), true, 'sin select de estado junto a los chips');
+        // El rojo del tipo (desgaste límite) es lo crítico; el chip de estado (reconocida, silenciada) no usa rojo.
+        assert.equal(await p.eval(`document.querySelectorAll('#alert-chips .badge.red, #alert-tbody .alerta-estado .badge.red').length`), 0, 'el estado de la alerta no usa rojo');
         const tabla = await p.eval(`[...document.querySelectorAll('#alert-tbody tr')].map(r => r.innerText.replace(/\\s+/g, ' ').trim())`);
-        assert.equal(tabla.length, filas.length, 'una fila por alerta');
-        // Cada alerta aparece con su matrícula; ninguna de otro alcance.
+        assert.equal(tabla.length, abiertas.length, 'una fila por alerta abierta');
+        // Cada alerta abierta aparece con su matrícula; ninguna de otro alcance.
         const vistas = tabla.join('\n');
-        for (const f of filas) assert.ok(vistas.includes(f.patente), `falta una alerta de ${f.patente}`);
+        for (const f of abiertas) assert.ok(vistas.includes(f.patente), `falta una alerta de ${f.patente}`);
         for (const pat of new Set(json(env, `select patente from public.vehiculos`).map(v => v.patente).filter(Boolean))) {
           if (!filas.some(f => f.patente === pat)) assert.ok(!vistas.includes(pat), `${pat} no debería aparecer en las alertas de ${rol}`);
         }
-        assert.ok(tabla.every(t => /Neumático crítico/.test(t)), 'solo críticas');
-        // Cada alerta lleva al vehículo (acción) y ofrece resolver.
-        assert.equal(await p.eval(`document.querySelectorAll('#alert-tbody tr [data-action="verVehiculo"]').length`), filas.length);
-        assert.equal(await p.eval(`document.querySelectorAll('#alert-tbody tr [data-action="alertasResolver"]').length`), filas.length);
-        // El bloque del nivel crítico solo lo ve el cliente global.
-        assert.equal(await p.eval(`!document.querySelector('#alert-config').hidden`), rol === 'global', 'nivel crítico editable solo para el cliente global');
+        // Cada alerta muestra la etiqueta de su tipo junto a su matrícula (la primera rotación lleva sus km: se compara por «Primera rotación»).
+        for (const f of abiertas) {
+          const etiqueta = presentacionAlerta({ tipo: f.tipo }).etiqueta.replace(/^Primera rotación .*/, 'Primera rotación');
+          assert.ok(tabla.some(t => t.includes(f.patente) && t.includes(etiqueta)), `la alerta de ${f.patente} (${f.tipo}) no muestra «${etiqueta}»`);
+        }
+        // Cada alerta lleva al vehículo (el nombre, botón para teclado; la fila entera también abre la ficha). Resolver, reconocer
+        // y silenciar son de la empresa: el equipo Neumet (admin) no los ve (F10 PR 10; la RPC sigue permitida para admin hasta C2,
+        // por eso aquí solo se mira la interfaz). Resolver y silenciar van en el menú «Más» de cada fila.
+        assert.equal(await p.eval(`document.querySelectorAll('#alert-tbody tr .alert-veh').length`), abiertas.length);
+        assert.equal(await p.eval(`document.querySelectorAll('#alert-tbody tr [data-action="alertasResolver"]').length`), rol === 'admin' ? 0 : abiertas.length);
+        // «Todas» muestra también las reconocidas y las silenciadas.
+        await p.click('#alert-chips [data-action="alertasEstado"]');
+        await p.esperar(`document.querySelectorAll('#alert-tbody tr').length === ${filas.length}`, { que: `${filas.length} alertas con el filtro Todas` });
+        assert.equal(await p.eval(`document.querySelectorAll('#alert-tbody [data-action="alertasReconocer"], #alert-tbody [data-action="alertasSilenciar"], #alert-tbody [data-action="alertasQuitarSilencio"]').length`) > 0, rol !== 'admin');
+        // El aviso hacia Empresa > Umbrales solo lo ve el administrador de empresa (cliente global).
+        assert.equal(await p.eval(`!document.querySelector('#alert-umbral-aviso').hidden`), rol === 'global', 'aviso solo para el administrador de empresa');
       });
     });
 
@@ -54,33 +73,19 @@ export function registrar(env) {
     }
 
     if (rol === 'global') {
-      test('Alertas (global): editar el nivel crítico reevalúa las alertas del cliente', async () => {
-        const cli = env.sql(`select id from public.clientes where nombre = 'Demo Transportes'`);
-        const orig = json(env, `select umbral_critico_mm, umbral_bajo_mm, umbral_retiro_mm from public.clientes where id = ${cli}`)[0];
-        const nuevo = Number(orig.umbral_bajo_mm) - 0.5;
-        try {
-          await flujo(env, 'alertas', rol, async p => {
-            await irA(p, 'alertas');
-            await p.esperar(`!document.querySelector('#alert-config').hidden && document.querySelector('#alert-umbral').value`, { que: 'nivel crítico cargado' });
-            await p.eval(`(() => { const i = document.querySelector('#alert-umbral'); i.value = '${String(nuevo).replace('.', ',')}'; })()`);
-            await p.click('#alert-config-guardar');
-            await p.esperar(`/${String(nuevo).replace('.', ',')}/.test(document.querySelector('#alert-umbral').value)`, { que: 'nivel guardado' });
-          });
-          assert.equal(Number(env.sql(`select umbral_critico_mm from public.clientes where id = ${cli}`)), nuevo);
-          assert.equal(
-            Number(env.sql(`select count(*) from public.v_estado_neumaticos e where e.cliente_id = ${cli} and e.estado = 'critico' and not exists (select 1 from public.alertas a where a.neumatico_id = e.neumatico_id and a.estado <> 'resuelta')`)), 0,
-            'todo neumático crítico con el nivel nuevo tiene su alerta');
-          // Valor inválido: el panel lo rechaza sin llamar a la base.
-          await flujo(env, 'alertas', rol, async p => {
-            await irA(p, 'alertas');
-            await p.esperar(`!document.querySelector('#alert-config').hidden && document.querySelector('#alert-umbral').value`);
-            await p.eval(`(() => { document.querySelector('#alert-umbral').value = '99'; })()`);
-            await p.click('#alert-config-guardar');
-            await p.esperar(`/debe quedar entre/.test(document.querySelector('#alert-config-error').textContent)`, { que: 'error de rango' });
-          });
-        } finally {
-          env.sql(`update public.clientes set umbral_critico_mm = ${orig.umbral_critico_mm} where id = ${cli}`);
-        }
+      // El nivel crítico se edita solo en Empresa > Umbrales (cubierto en empresa-panel); Alertas no escribe umbrales.
+      test('Alertas (global): sin tarjeta de nivel crítico, con aviso hacia Empresa > Umbrales y sin alerta_configurar', async () => {
+        const desde = env.peticiones.length;
+        await flujo(env, 'alertas-sin-umbral', rol, async p => {
+          await irA(p, 'alertas');
+          await p.esperar(`document.querySelectorAll('#alert-tbody tr').length > 0`, { que: 'lista de alertas' });
+          assert.equal(await p.eval(`!!document.querySelector('#alert-config, #alert-umbral, #alert-histeresis, [data-action="alertasGuardarConfig"]')`), false, 'no debe quedar la tarjeta');
+          assert.equal(await p.eval(`/Empresa > Umbrales/.test(document.querySelector('#alert-umbral-aviso').innerText)`), true, 'aviso hacia Empresa > Umbrales');
+        });
+        const mias = env.peticiones.slice(desde).filter(r => r.tag === 'global/alertas-sin-umbral');
+        assert.ok(mias.length > 0, 'el flujo registró peticiones');
+        assert.ok(mias.every(r => !/alerta_configurar/.test(r.path) && !/\/clientes\b.*(umbral|histeresis)/.test(r.path + r.search) && r.method !== 'PATCH'), 'Alertas no escribe ni lee umbrales');
+        // Los GET /clientes?select=id,nombre del arranque (core/auth.js) son del perfil, no de Alertas: se filtra por columnas de umbral (path y search van separados en el proxy).
       });
     }
 

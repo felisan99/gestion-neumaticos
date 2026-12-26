@@ -1,5 +1,5 @@
 // Montar y retirar neumáticos con base real (neumatico_montar / neumatico_desmontar): un coche creado sin neumáticos se
-// carga desde el detalle (cubierta del stock y cubierta nueva, posición por posición), se retira un neumático para
+// carga desde el detalle (cubierta del stock y neumático nuevo, posición por posición), se retira un neumático para
 // corregir un montaje, la API de proveedor deja de responder «sin_neumaticos», el perfil de sucursal solo opera en su
 // sucursal y sin stock, «Otra Empresa SA» no puede tocar nada de Demo Transportes y los montajes simultáneos en la
 // misma posición se serializan (uno confirma y el otro falla con error claro).
@@ -15,6 +15,8 @@ const sucDemo = (env, nombre) => Number(env.sql(`select id from public.sucursale
 
 const rpc = (p, nombre, args) => p.eval(`import('/assets/js/core/supabase.js').then(m => m.db.rpc(${JSON.stringify(nombre)}, ${JSON.stringify(args)})).then(r => ({ data: r.data, error: r.error && { code: r.error.code, message: r.error.message } }))`);
 const elegir = (p, sel, valor) => p.eval(`(() => { const s = document.querySelector(${JSON.stringify(sel)}); s.value = ${JSON.stringify(String(valor))}; s.dispatchEvent(new Event('change', { bubbles: true })); })()`);
+// Distribución: tarjetas de radio. Elegir es un clic en la tarjeta del código.
+const elegirDistribucion = (p, codigo) => p.eval(`document.querySelector('#veh-nuevo-distribucion input[value=${JSON.stringify(codigo)}]').click()`);
 const visible = (p, sel) => p.eval(`!!document.querySelector(${JSON.stringify(sel)}) && document.querySelector(${JSON.stringify(sel)}).getClientRects().length > 0`);
 
 const nuevoVehiculo = (env, patente, { cliente = DEMO, sucursal = null, tipo = 10, odometro = 'null' } = {}) =>
@@ -45,7 +47,36 @@ const enEstado = (p, re) => p.esperar(`${re}.test(document.querySelector('#mont-
 const toast = (p, re) => p.esperar(`${re}.test(document.querySelector('#toast-msg').textContent)`, { que: `aviso ${re}` });
 
 export function registrar(env) {
-  test('Montar (global): coche sin neumáticos, estado vacío, montar del stock y cubierta nueva seguidas, retirar y API', async () => {
+  test('Neumáticos sin quema (global): se eligen y se buscan por su código; la profundidad inicial se completa sola', async () => {
+    const vid = nuevoVehiculo(env, 'E2EM900');
+    const id = nuevaCubierta(env, 'E2EM-C1');
+    env.sql(`update public.neumaticos set numero_quema = null, codigo = '88641' where id = ${id}`);
+    const conMm = nuevaCubierta(env, 'E2EM-C2', { marca: 'MarcaMm' });
+    env.sql(`update public.neumaticos set profundidad_inicial_mm = 17.5 where id = ${conMm}`);
+    await flujo(env, 'montar-por-codigo', 'global', async p => {
+      await abrirDetalleDe(p, 'E2EM900');
+      await p.click('#vd-resumen [data-action="neumatico-montar"]');
+      await p.esperar(`document.querySelector('#modal-montar').classList.contains('show')`, { que: 'modal de montar' });
+      await p.escribir('#mont-buscar', '88641');
+      await p.esperar(`document.querySelectorAll('#mont-lista .mont-fila').length === 1`, { que: 'filtrada por código' });
+      assert.match(await texto(p, '#mont-lista'), /Código 88641/);
+      await p.enter();
+      await enEstado(p, /Montado: Delantera izquierda/);
+      await p.click('#mont-tab-nuevo');
+      await p.escribir('#mont-marca', 'marcamm'); await p.escribir('#mont-modelo', 'mod'); await p.enter();
+      await enEstado(p, /Montado: Delantera derecha/);
+      await p.click('#mont-cerrar');
+      // El código exacto abre el coche donde quedó montado.
+      await irA(p, 'alertas');
+      await p.escribir('#busq-global-input', '88641'); await p.enter();
+      await p.esperar(`document.querySelector('#view-vehiculo-detalle').classList.contains('active') && /E2EM900/.test(document.querySelector('#vd-cab').innerText)`, { que: 'detalle por código' });
+    });
+    assert.equal(Number(env.sql(`select posicion from public.neumaticos where id = ${id}`)), 1);
+    assert.equal(Number(env.sql(`select profundidad_inicial_mm from public.neumaticos where vehiculo_id = ${vid} and posicion = 2`)), 17.5);
+    env.sql(`delete from public.neumaticos where id = ${conMm}`);
+  });
+
+  test('Montar (global): coche sin neumáticos, estado vacío, montar del stock y neumático nuevo seguidas, retirar y API', async () => {
     const vid = nuevoVehiculo(env, 'E2EM001', { odometro: 1000 });
     const salto = sucDemo(env, 'Salto');
     const s1 = nuevaCubierta(env, 'E2EM-S1', { sucursal: salto }), s2 = nuevaCubierta(env, 'E2EM-S2', { condicion: 'reparado' });
@@ -75,26 +106,30 @@ export function registrar(env) {
       await p.esperar(`document.querySelectorAll('#mont-lista .mont-fila').length === 1`, { que: 'una cubierta filtrada' });
       assert.deepEqual(await lista(), ['E2EM-S1']);
       await p.click('#mont-lista input[name="mont-cubierta"]');
-      await p.esperar(`/^P1: entra cubierta E2EM-S1/.test(document.querySelector('#mont-resumen').textContent)`, { que: 'resumen' });
+      await p.esperar(`/^Delantera izquierda: entra neumático E2EM-S1/.test(document.querySelector('#mont-resumen').textContent)`, { que: 'resumen' });
       await p.click('#mont-confirmar');
-      await enEstado(p, /Montado en P1\. Siguiente posición libre: P2/);
+      await enEstado(p, /Montado: Delantera izquierda\. Siguiente posición libre: Delantera derecha/);
       assert.equal(await p.eval(`document.querySelector('#mont-pos').value`), '2', 'ofrece la siguiente libre sin cerrar el flujo');
       assert.equal(await p.eval(`document.querySelector('#modal-montar').classList.contains('show')`), true);
-      // Cubierta nueva en P2 (con quema, km previos, vida y odómetro)
+      // Neumático nuevo en P2 (con quema, km previos, vida y odómetro)
       await p.click('#mont-tab-nuevo');
       await p.escribir('#mont-marca', 'Goodyear'); await p.escribir('#mont-modelo', 'G661'); await p.escribir('#mont-quema', 'E2EM-N1');
-      await p.escribir('#mont-km-previos', '1500'); await elegir(p, '#mont-vida', 1); await p.escribir('#mont-odo', '2500');
-      await p.click('#mont-confirmar');
-      await enEstado(p, /Montado en P2\. Siguiente posición libre: P3/);
+      assert.equal(await visible(p, '#mont-tabs'), true, 'con stock hay dos orígenes: se ven las pestañas');
+      await p.escribir('#mont-km-previos', '1500'); await p.escribir('#mont-vida', '1'); await p.escribir('#mont-mm', '11,5'); await p.eval(`document.querySelector('#mont-fecha').value = '2026-03-04'`); await p.escribir('#mont-odo', '2500');
+      // «Enter» en el último campo envía el formulario (docs/14 §5, regla 3): sin hacer clic en «Montar».
+      await p.enter();
+      await enEstado(p, /Montado: Delantera derecha\. Siguiente posición libre: Eje 2 izquierda exterior/);
+      // Marca, modelo y fecha de compra pasan a la siguiente posición; quema, km previos y odómetro se borran.
+      assert.deepEqual(await p.eval(`['#mont-marca', '#mont-modelo', '#mont-fecha', '#mont-quema', '#mont-km-previos', '#mont-odo'].map(s => document.querySelector(s).value)`), ['Goodyear', 'G661', '2026-03-04', '', '', '']);
       // Otra del stock en P3 (reparada) y terminar
       await p.click('#mont-tab-stock');
       await p.escribir('#mont-buscar', 'E2EM-S2');
       await p.esperar(`document.querySelectorAll('#mont-lista .mont-fila').length === 1`, { que: 'S2 filtrada' });
       await p.click('#mont-lista input[name="mont-cubierta"]');
       await p.click('#mont-confirmar');
-      await enEstado(p, /Montado en P3\. Siguiente posición libre: P4/);
+      await enEstado(p, /Montado: Eje 2 izquierda exterior\. Siguiente posición libre: Eje 2 izquierda interior/);
       await p.click('#mont-cerrar');
-      await p.esperar(`!document.querySelector('#modal-montar').classList.contains('show') && /3 neumáticos/.test(document.querySelector('#vd-resumen').textContent)`, { que: 'detalle con 3 neumáticos' });
+      await p.esperar(`!document.querySelector('#modal-montar').classList.contains('show') && /3 neumáticos/.test(document.querySelector('#vd-cab').textContent)`, { que: 'detalle con 3 neumáticos' });
       assert.equal(await p.eval(`document.querySelectorAll('#vd-diagrama .vd-vacia').length`), 7);
       assert.equal(await p.eval(`!!document.querySelector('#vd-resumen .vd-vacio')`), false, 'ya no hay estado vacío');
     }, { http: RECHAZO });
@@ -104,7 +139,8 @@ export function registrar(env) {
     assert.equal(m[0].id, s1, 'la cubierta del stock es la misma fila (Nuevo -> Usado)');
     assert.equal(m[0].idneumatico, 'CB-E2EM-E2EM-S1');
     assert.equal(m[2].id, s2);
-    assert.match(m[1].idneumatico, /^CN-\d+-2-[0-9a-f]{8}$/, 'la cubierta nueva recibe un idneumatico único');
+    assert.equal(Number(env.sql(`select profundidad_inicial_mm from public.neumaticos where id = ${m[1].id}`)), 11.5, 'guarda la profundidad de la banda');
+    assert.match(m[1].idneumatico, /^CN-\d+-2-[0-9a-f]{8}$/, 'la neumático nuevo recibe un idneumatico único');
     assert.deepEqual([m[1].marca, m[1].vida, m[1].km_previos, m[1].auxilio], ['Goodyear', 1, 1500, false]);
     const ev = eventos(env, vid, 'montaje');
     assert.deepEqual(ev.map(e => [e.posicion_destino, e.odometro_km]), [[1, null], [2, 2500], [3, null]]);
@@ -116,7 +152,7 @@ export function registrar(env) {
     const m0 = med();
     assert.equal(motivos(guardarApi(env, 'E2EM001', items)), '1:true:-,2:true:-,3:true:-,4:false:posicion');
     assert.equal(med(), m0 + 3, 'las 3 mediciones quedaron guardadas');
-    assert.equal(Number(env.sql(`select count(*) from public.mediciones where idneumatico = 'CB-E2EM-E2EM-S1'`)), 1, 'la medición es de la cubierta (misma quema)');
+    assert.equal(Number(env.sql(`select count(*) from public.mediciones where idneumatico = 'CB-E2EM-E2EM-S1'`)), 1, 'la medición es del neumático (misma quema)');
 
     // Retirar: S1 vuelve al stock (Salto) y el neumático nuevo sale de baja, desde el panel de cada rueda
     await flujo(env, 'retirar', 'global', async p => {
@@ -129,19 +165,20 @@ export function registrar(env) {
       assert.equal(await visible(p, '#ret-quema-wrap'), false, 'tiene quema: no la pide');
       await elegir(p, '#ret-suc', salto);
       await p.click('#ret-confirmar');
-      await toast(p, /Neumático retirado de P1/);
+      await toast(p, /Neumático retirado: Delantera izquierda/);
       await p.esperar(`!!document.querySelector('#vd-diagrama .vd-vacia[data-pos="1"]') && !document.querySelector('#vd-panel').classList.contains('abierto')`, { que: 'P1 vacía y panel cerrado' });
-      // P2 (cubierta nueva): baja con motivo obligatorio
+      // P2 (neumático nuevo): baja con motivo del catálogo; «otro» pide el texto
       await p.click('#vd-diagrama .vd-rueda[data-pos="2"]');
       await p.esperar(`!!document.querySelector('#vd-panel [data-action="neumatico-retirar"]')`, { que: 'panel de P2' });
       await p.click('#vd-panel [data-action="neumatico-retirar"]');
       await p.esperar(`document.querySelector('#modal-retirar').classList.contains('show')`, { que: 'modal de retirar P2' });
       await p.eval(`document.querySelector('input[name="ret-destino"][value="baja"]').click()`);
+      await elegir(p, '#ret-motivo', 'otro');
       await p.click('#ret-confirmar');
-      await p.esperar(`/Falta el motivo de la baja/.test(document.querySelector('#ret-error').textContent)`, { que: 'motivo obligatorio' });
-      await p.escribir('#ret-motivo', 'Montaje equivocado');
+      await p.esperar(`/Escribir el motivo/.test(document.querySelector('#ret-error').textContent)`, { que: 'texto del motivo «otro»' });
+      await p.escribir('#ret-motivo-texto', 'Montaje equivocado');
       await p.click('#ret-confirmar');
-      await toast(p, /Neumático retirado de P2/);
+      await toast(p, /Neumático retirado: Delantera derecha/);
       await p.esperar(`!!document.querySelector('#vd-diagrama .vd-vacia[data-pos="2"]')`, { que: 'P2 vacía' });
     }, { http: RECHAZO });
 
@@ -157,28 +194,30 @@ export function registrar(env) {
 
   test('Montar (global): alta de vehículo con «Cargar neumáticos ahora» lleva al detalle vacío', async () => {
     await flujo(env, 'alta-cargar', 'global', async p => {
-      await irA(p, 'sucursales');
-      await p.esperar(`document.querySelectorAll('#suc-vehiculos tr[data-vehiculo]').length > 0`, { que: 'vista Sucursales cargada' });
-      assert.equal(await p.eval(`document.querySelector('#suc-veh-cargar').checked`), false, 'la opción empieza desmarcada');
-      await p.escribir('#suc-veh-numero', '8801');
-      await p.escribir('#suc-veh-patente', 'e2e 8801');
-      await p.eval(`document.querySelector('#suc-veh-cargar').click()`);
-      await p.click('[data-action="sucursalVehiculoCrear"]');
+      await irA(p, 'vehiculos');
+      await p.click('#btn-veh-agregar');
+      assert.equal(await p.eval(`document.querySelector('#veh-nuevo-cargar').checked`), true, 'la opción empieza marcada');
+      await p.escribir('#veh-nuevo-numero', '8801');
+      await p.escribir('#veh-nuevo-patente', 'e2e 8801');
+      await elegirDistribucion(p, '6x2');
+      await p.click('#veh-nuevo-guardar');
       await p.esperar(`document.querySelector('#view-vehiculo-detalle').classList.contains('active') && /Coche 8801/.test(document.querySelector('#vd-cab').textContent) && !!document.querySelector('#vd-resumen .vd-vacio')`, { que: 'detalle del vehículo nuevo, vacío' });
-      assert.match(await texto(p, '#vd-volver'), /Volver a Sucursales/);
+      assert.match(await texto(p, '#breadcrumb-parent'), /Vehículos/);
       assert.match(await texto(p, '#vd-resumen'), /Cargar neumáticos/);
     }, { http: RECHAZO });
-    const v = json(env, `select id, nombre, tipo_ruedas, cliente_id from public.vehiculos where patente = 'e2e 8801'`)[0];
-    assert.deepEqual([v.nombre, v.tipo_ruedas], ['Coche 8801', 10]);
+    const v = json(env, `select id, nombre, tipo_ruedas, distribucion, cliente_id from public.vehiculos where patente = 'e2e 8801'`)[0];
+    assert.deepEqual([v.nombre, v.tipo_ruedas, v.distribucion], ['Coche 8801', 10, '6x2']);
     assert.equal(Number(env.sql(`select count(*) from public.neumaticos where vehiculo_id = ${v.id}`)), 0);
-    // Sin marcar la opción, el alta no navega
+    // Desmarcada la opción, el alta no navega
     await flujo(env, 'alta-sin-cargar', 'global', async p => {
-      await irA(p, 'sucursales');
-      await p.esperar(`document.querySelectorAll('#suc-vehiculos tr[data-vehiculo]').length > 0`, { que: 'vista Sucursales cargada' });
-      await p.escribir('#suc-veh-numero', '8802');
-      await p.click('[data-action="sucursalVehiculoCrear"]');
-      await p.esperar(`/Coche 8802/.test(document.querySelector('#suc-vehiculos').textContent)`, { que: 'vehículo en el listado' });
-      assert.equal(await p.eval(`document.querySelector('#view-sucursales').classList.contains('active')`), true);
+      await irA(p, 'vehiculos');
+      await p.click('#btn-veh-agregar');
+      await p.escribir('#veh-nuevo-numero', '8802');
+      await elegirDistribucion(p, '4x2');
+      await p.eval(`document.querySelector('#veh-nuevo-cargar').click()`);
+      await p.click('#veh-nuevo-guardar');
+      await p.esperar(`/Coche 8802/.test(document.querySelector('#veh-lista').textContent)`, { que: 'vehículo en la lista' });
+      assert.equal(await p.eval(`document.querySelector('#view-vehiculos').classList.contains('active')`), true);
     });
   });
 
@@ -195,12 +234,12 @@ export function registrar(env) {
         const r = await Promise.all([
           rpc(p, 'neumatico_montar', { p_vehiculo_id: mia, p_posicion: 1, p_cubierta_id: cub }),
           rpc(p, 'neumatico_montar', { p_vehiculo_id: ajena, p_posicion: 1, p_nuevo: { marca: 'Hack' } }),
-          rpc(p, 'neumatico_desmontar', { p_vehiculo_id: ajena, p_posicion: 1, p_destino: 'baja', p_motivo: 'x' }),
+          rpc(p, 'neumatico_desmontar', { p_vehiculo_id: ajena, p_posicion: 1, p_destino: 'baja', p_motivo_codigo: 'desgaste' }),
         ]);
         for (const x of r) assert.equal(x.error && x.error.code, '42501', JSON.stringify(x));
       }, { http: RECHAZO });
       assert.equal(foto(env), antes, 'los rechazos no cambiaron nada');
-      // Por interfaz: sin pestaña «Del stock»; monta una cubierta nueva y la retira a baja
+      // Por interfaz: sin pestaña «Del stock»; monta un neumático nuevo y la retira a baja
       const pat = `E2ET${rol.slice(0, 3).toUpperCase()}`;
       await flujo(env, 'montar-nueva', rol, async p => {
         await abrirDetalleDe(p, pat);
@@ -208,12 +247,13 @@ export function registrar(env) {
         await p.click('#vd-resumen [data-action="neumatico-montar"]');
         await p.esperar(`document.querySelector('#modal-montar').classList.contains('show')`, { que: 'modal de montar' });
         assert.equal(await visible(p, '#mont-tab-stock'), false, 'el perfil de sucursal no usa el stock');
-        assert.equal(await visible(p, '#mont-panel-nuevo'), true, 'empieza en «Cubierta nueva»');
+        assert.equal(await visible(p, '#mont-tabs'), false, 'con un solo origen no hay pestañas');
+        assert.equal(await visible(p, '#mont-panel-nuevo'), true, 'empieza en «Neumático nuevo»');
         await p.escribir('#mont-marca', 'Pirelli');
         await p.click('#mont-confirmar');
-        await enEstado(p, /Montado en P1\. Siguiente posición libre: P2/);
+        await enEstado(p, /Montado: Delantera izquierda\. Siguiente posición libre: Delantera derecha/);
         await p.click('#mont-cerrar');
-        await p.esperar(`/1 neumático/.test(document.querySelector('#vd-resumen').textContent) && !document.querySelector('#modal-montar').classList.contains('show')`, { que: 'detalle con 1 neumático' });
+        await p.esperar(`/1 neumático/.test(document.querySelector('#vd-cab').textContent) && !document.querySelector('#modal-montar').classList.contains('show')`, { que: 'detalle con 1 neumático' });
         // Retirar: sin «Stock» entre los destinos
         await p.click('#vd-diagrama .vd-rueda[data-pos="1"]');
         await p.esperar(`!!document.querySelector('#vd-panel [data-action="neumatico-retirar"]')`, { que: 'panel de P1' });
@@ -222,7 +262,7 @@ export function registrar(env) {
         assert.equal(await p.eval(`[...document.querySelectorAll('input[name="ret-destino"]')].map(i => i.value).join()`), 'reparacion,baja');
         await p.eval(`document.querySelector('input[name="ret-destino"][value="reparacion"]').click()`);
         await p.click('#ret-confirmar');
-        await toast(p, /Neumático retirado de P1/);
+        await toast(p, /Neumático retirado: Delantera izquierda/);
       }, { http: RECHAZO });
       const vid = Number(env.sql(`select id from public.vehiculos where patente = '${pat}'`));
       const filas = montados(env, vid);
@@ -241,8 +281,8 @@ export function registrar(env) {
       const r = await Promise.all([
         rpc(p, 'neumatico_montar', { p_vehiculo_id: vid, p_posicion: 5, p_nuevo: { marca: 'Hack' } }),
         rpc(p, 'neumatico_montar', { p_vehiculo_id: vid, p_posicion: 6, p_cubierta_id: cubDemo }),
-        rpc(p, 'neumatico_desmontar', { p_vehiculo_id: vid, p_posicion: 3, p_destino: 'baja', p_motivo: 'x' }),
-        rpc(p, 'neumatico_desmontar', { p_vehiculo_id: 99999999, p_posicion: 3, p_destino: 'baja', p_motivo: 'x' }),
+        rpc(p, 'neumatico_desmontar', { p_vehiculo_id: vid, p_posicion: 3, p_destino: 'baja', p_motivo_codigo: 'desgaste' }),
+        rpc(p, 'neumatico_desmontar', { p_vehiculo_id: 99999999, p_posicion: 3, p_destino: 'baja', p_motivo_codigo: 'desgaste' }),
       ]);
       for (const x of r) assert.equal(x.error && x.error.code, '42501', JSON.stringify(x));
       // En su propio vehículo: la cubierta de Demo no existe para ella y su quema 'S-001' ya está en su stock
@@ -288,9 +328,16 @@ export function registrar(env) {
     assert.equal(montados(env, v1).length + montados(env, v2).length, 1);
   });
 
-  test('Montar (admin): puede montar y retirar en cualquier vehículo; las posiciones inexistentes se rechazan', async () => {
+  test('Montar (admin): 42501 en montar y desmontar (C2); el global monta y retira; las posiciones inexistentes se rechazan', async () => {
     const vid = nuevoVehiculo(env, 'E2EM008', { tipo: 16 });
     await flujo(env, 'admin', 'admin', async p => {
+      const m = await rpc(p, 'neumatico_montar', { p_vehiculo_id: vid, p_posicion: 16, p_nuevo: { marca: 'Adm' } });
+      assert.equal(m.error && m.error.code, '42501', 'el equipo Neumet ya no monta (C2)');
+      const d = await rpc(p, 'neumatico_desmontar', { p_vehiculo_id: vid, p_posicion: 16, p_destino: 'reparacion', p_motivo_codigo: 'desgaste' });
+      assert.equal(d.error && d.error.code, '42501');
+    }, { http: RECHAZO });
+    assert.deepEqual(montados(env, vid), []);
+    await flujo(env, 'global-montar', 'global', async p => {
       const ok = await rpc(p, 'neumatico_montar', { p_vehiculo_id: vid, p_posicion: 16, p_nuevo: { marca: 'Adm' } });
       assert.equal(ok.error, null, JSON.stringify(ok));
       const aux = await rpc(p, 'neumatico_montar', { p_vehiculo_id: vid, p_posicion: 99, p_nuevo: { marca: 'Aux' } });
@@ -299,9 +346,49 @@ export function registrar(env) {
       assert.equal(fuera.error && fuera.error.code, '23514');
       const ocupada = await rpc(p, 'neumatico_montar', { p_vehiculo_id: vid, p_posicion: 16, p_nuevo: { marca: 'X' } });
       assert.equal(ocupada.error && ocupada.error.code, '55000');
-      const out = await rpc(p, 'neumatico_desmontar', { p_vehiculo_id: vid, p_posicion: 99, p_destino: 'reparacion' });
+      const out = await rpc(p, 'neumatico_desmontar', { p_vehiculo_id: vid, p_posicion: 99, p_destino: 'reparacion', p_motivo_codigo: 'desgaste' });
       assert.equal(out.error, null);
     }, { http: RECHAZO });
     assert.deepEqual(montados(env, vid).map(x => [x.posicion, x.estado, x.auxilio]), [[16, 'montado', false], [98, 'reparacion', false]]);
+  });
+
+  test('Retirar (global): el motivo sale del catálogo, «otro» exige texto, el p_motivo libre no sirve y el flag exige odómetro', async () => {
+    const vid = nuevoVehiculo(env, 'E2EM009', { tipo: 10, odometro: '1000' });
+    await flujo(env, 'global-motivos', 'global', async p => {
+      for (const pos of [1, 2]) {
+        const m = await rpc(p, 'neumatico_montar', { p_vehiculo_id: vid, p_posicion: pos, p_nuevo: { marca: 'Mot' } });
+        assert.equal(m.error, null, JSON.stringify(m));
+      }
+      // Sin motivo, o con el p_motivo libre de antes: la base exige el motivo del catálogo (RN-14)
+      const sin = await rpc(p, 'neumatico_desmontar', { p_vehiculo_id: vid, p_posicion: 1, p_destino: 'baja' });
+      assert.equal(sin.error && sin.error.code, '22023');
+      assert.match(sin.error.message, /indicar el motivo del movimiento/);
+      const libre = await rpc(p, 'neumatico_desmontar', { p_vehiculo_id: vid, p_posicion: 1, p_destino: 'baja', p_motivo: 'Texto libre' });
+      assert.equal(libre.error && libre.error.code, '22023');
+      // Un código de otro tipo (rotación) no sirve para retirar
+      const cruzado = await rpc(p, 'neumatico_desmontar', { p_vehiculo_id: vid, p_posicion: 1, p_destino: 'baja', p_motivo_codigo: 'swap_20000' });
+      assert.match(cruzado.error.message, /motivo inválido para este movimiento/);
+      // «otro» sin texto
+      const otro = await rpc(p, 'neumatico_desmontar', { p_vehiculo_id: vid, p_posicion: 1, p_destino: 'baja', p_motivo_codigo: 'otro' });
+      assert.match(otro.error.message, /indicar el texto del motivo/);
+      const ok = await rpc(p, 'neumatico_desmontar', { p_vehiculo_id: vid, p_posicion: 1, p_destino: 'baja', p_motivo_codigo: 'desgaste' });
+      assert.equal(ok.error, null, JSON.stringify(ok));
+    }, { http: RECHAZO });
+    assert.deepEqual(json(env, `select motivo_codigo, motivo_texto from public.eventos_neumatico where vehiculo_id = ${vid} and tipo = 'baja'`), [{ motivo_codigo: 'desgaste', motivo_texto: null }]);
+    // Con el flag del cliente, el odómetro es obligatorio y no puede ser menor al actual (RN-12)
+    env.sql(`update public.clientes set odometro_obligatorio = true where id = ${DEMO}`);
+    try {
+      await flujo(env, 'global-odometro', 'global', async p => {
+        const sinLectura = await rpc(p, 'neumatico_desmontar', { p_vehiculo_id: vid, p_posicion: 2, p_destino: 'baja', p_motivo_codigo: 'desgaste' });
+        assert.equal(sinLectura.error && sinLectura.error.code, '22023');
+        assert.match(sinLectura.error.message, /odometro obligatorio/);
+        const menor = await rpc(p, 'neumatico_desmontar', { p_vehiculo_id: vid, p_posicion: 2, p_destino: 'baja', p_motivo_codigo: 'desgaste', p_odometro_km: 900 });
+        assert.equal(menor.error && menor.error.code, '23514');
+        const ok = await rpc(p, 'neumatico_desmontar', { p_vehiculo_id: vid, p_posicion: 2, p_destino: 'baja', p_motivo_codigo: 'desgaste', p_odometro_km: 1200 });
+        assert.equal(ok.error, null, JSON.stringify(ok));
+      }, { http: RECHAZO });
+    } finally {
+      env.sql(`update public.clientes set odometro_obligatorio = false where id = ${DEMO}`);
+    }
   });
 }

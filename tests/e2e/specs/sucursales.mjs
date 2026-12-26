@@ -26,6 +26,8 @@ async function abrirSucursales(p, { filasVeh } = {}) {
   await p.esperar(`document.querySelectorAll('#suc-lista tr[data-sucursal], #suc-lista .salud-muted').length > 0 && ${filasVeh === undefined ? 'true' : `document.querySelectorAll('#suc-vehiculos tr[data-vehiculo]').length === ${filasVeh}`}`, { que: 'vista Sucursales cargada' });
 }
 const elegir = (p, sel, valor) => p.eval(`(() => { const s = document.querySelector(${JSON.stringify(sel)}); s.value = ${JSON.stringify(String(valor))}; s.dispatchEvent(new Event('change', { bubbles: true })); })()`);
+// Distribución: tarjetas de radio. Elegir es un clic en la tarjeta del código.
+const elegirDistribucion = (p, codigo) => p.eval(`document.querySelector('#veh-nuevo-distribucion input[value=${JSON.stringify(codigo)}]').click()`);
 const confirmar = async (p, titulo) => {
   await p.esperar(`document.querySelector('#modal-confirm').classList.contains('show') && document.querySelector('#confirm-title').textContent === ${JSON.stringify(titulo)}`, { que: `confirmación «${titulo}»` });
   return p;
@@ -50,19 +52,21 @@ export function registrar(env) {
     await flujo(env, 'crud', 'global', async p => {
       await abrirSucursales(p);
       await p.escribir('#suc-nombre', 'Rivera E2E');
-      await p.click('[data-action="sucursalCrear"]');
+      await p.click('#suc-agregar');
       await p.esperar(`/Sucursal creada/.test(document.querySelector('#toast-msg').textContent) && [...document.querySelectorAll('#suc-lista input')].some(i => i.value === 'Rivera E2E')`, { que: 'sucursal creada' });
       const fila = filas(env, `select id, cliente_id from public.sucursales where nombre = 'Rivera E2E'`);
       assert.equal(fila.length, 1);
       assert.equal(Number(env.sql(`select ${DEMO}`)), fila[0].cliente_id, 'queda en el cliente del usuario');
-      assert.equal(Number(env.sql(`select count(*) from public.audit_log where entidad = 'sucursales' and entidad_id = '${fila[0].id}' and accion = 'INSERT' and actor_rol = 'cliente'`)), 1);
+      assert.equal(Number(env.sql(`select count(*) from public.audit_log where entidad = 'sucursales' and entidad_id = '${fila[0].id}' and accion = 'INSERT' and actor_rol = 'admin_empresa'`)), 1);
       // El selector de la barra superior se actualiza sin recargar
       await p.esperar(`[...document.querySelectorAll('#sec-select option')].some(o => o.textContent === 'Rivera E2E')`, { que: 'selector actualizado' });
 
       // Duplicado (sin distinguir mayúsculas)
       await p.escribir('#suc-nombre', 'rivera e2e');
-      await p.click('[data-action="sucursalCrear"]');
-      await p.esperar(`/Ya existe una sucursal/.test(document.querySelector('#toast-msg').textContent)`, { que: 'aviso de nombre repetido' });
+      await p.click('#suc-agregar');
+      // El error sale una sola vez, en línea (#suc-error), sin toast rojo.
+      await p.esperar(`document.querySelector('#suc-error').classList.contains('show') && /Ya existe una sucursal/.test(document.querySelector('#suc-error').textContent)`, { que: 'aviso de nombre repetido' });
+      assert.equal(await p.eval(`document.querySelector('#toast').classList.contains('error') && document.querySelector('#toast').classList.contains('show')`), false, 'el error no se repite en un toast');
 
       // Renombrar
       await p.escribir(`#suc-n-${fila[0].id}`, 'Rivera Norte');
@@ -100,23 +104,40 @@ export function registrar(env) {
     assert.equal(foto(env), antes);
   });
 
-  test('Sucursales (global): agregar un vehículo con sucursal, matrícula y tipo de ruedas', async () => {
+  test('Vehículos (global): agregar un vehículo con sucursal, matrícula y distribución de neumáticos', async () => {
     await flujo(env, 'vehiculo-nuevo', 'global', async p => {
-      await abrirSucursales(p);
-      await p.escribir('#suc-veh-numero', '777');
-      await p.escribir('#suc-veh-patente', 'e2e 0777');
-      await elegir(p, '#suc-veh-ruedas', 16);
-      await elegir(p, '#suc-veh-sucursal', Number(env.sql(`select ${sucDemo('salto')}`)));
-      await p.click('[data-action="sucursalVehiculoCrear"]');
+      await irA(p, 'vehiculos');
+      await p.click('#btn-veh-agregar');
+      await p.esperar(`document.querySelector('#modal-veh-nuevo').classList.contains('show')`, { que: 'diálogo de alta' });
+      await p.escribir('#veh-nuevo-numero', '777');
+      await p.escribir('#veh-nuevo-patente', 'e2e 0777');
+      await elegir(p, '#veh-nuevo-sucursal', Number(env.sql(`select ${sucDemo('salto')}`)));
+      // Sin distribución no se crea: elegirla es obligatorio y no hay valor por defecto
+      assert.equal(await p.eval(`(document.querySelector('#veh-nuevo-distribucion input[name="distribucion"]:checked') || { value: '' }).value`), '', 'sin distribución preseleccionada');
+      await p.click('#veh-nuevo-guardar');
+      await p.esperar(`/distribución de neumáticos/.test(document.querySelector('#veh-nuevo-error').textContent)`, { que: 'aviso de distribución obligatoria' });
+      assert.equal(Number(env.sql(`select count(*) from public.vehiculos where numero = '777'`)), 0);
+      await elegirDistribucion(p, '8x4');
+      await p.click('#veh-nuevo-guardar');
       await p.esperar(`/Vehículo agregado/.test(document.querySelector('#toast-msg').textContent)`, { que: 'vehículo agregado' });
-      const v = filas(env, `select cliente_id, nombre, numero, patente, patente_norm, tipo_ruedas, activo, sucursal_id from public.vehiculos where numero = '777'`);
-      assert.deepEqual(v, [{ cliente_id: Number(env.sql(`select ${DEMO}`)), nombre: 'Coche 777', numero: '777', patente: 'e2e 0777', patente_norm: 'E2E0777', tipo_ruedas: 16, activo: true, sucursal_id: Number(env.sql(`select ${sucDemo('salto')}`)) }]);
-      await p.esperar(`!!document.querySelector('#suc-vehiculos tr[data-vehiculo]') && /Coche 777/.test(document.querySelector('#suc-vehiculos').textContent)`, { que: 'vehículo en el listado' });
-      // Número repetido
-      await p.escribir('#suc-veh-numero', '777');
-      await p.click('[data-action="sucursalVehiculoCrear"]');
-      await p.esperar(`/número de coche/.test(document.querySelector('#toast-msg').textContent)`, { que: 'aviso de número repetido' });
+      const v = filas(env, `select cliente_id, nombre, numero, patente, patente_norm, tipo_ruedas, distribucion, activo, sucursal_id from public.vehiculos where numero = '777'`);
+      assert.deepEqual(v, [{ cliente_id: Number(env.sql(`select ${DEMO}`)), nombre: 'Coche 777', numero: '777', patente: 'e2e 0777', patente_norm: 'E2E0777', tipo_ruedas: 16, distribucion: '8x4', activo: true, sucursal_id: Number(env.sql(`select ${sucDemo('salto')}`)) }]);
+      await p.esperar(`/Coche 777/.test(document.querySelector('#veh-lista').textContent)`, { que: 'vehículo en la lista' });
+      // Número repetido: el diálogo queda abierto con el mensaje
+      await p.click('#btn-veh-agregar');
+      await p.escribir('#veh-nuevo-numero', '777');
+      await elegirDistribucion(p, '6x2');
+      await p.click('#veh-nuevo-guardar');
+      await p.esperar(`/número de coche/.test(document.querySelector('#veh-nuevo-error').textContent)`, { que: 'aviso de número repetido' });
       assert.equal(Number(env.sql(`select count(*) from public.vehiculos where numero = '777'`)), 1);
+      // «Otra distribución» (fuera del catálogo): pide el tipo de ruedas y el vehículo queda sin distribución definida
+      await p.escribir('#veh-nuevo-numero', '778');
+      await elegirDistribucion(p, 'otra');
+      assert.equal(await p.eval(`document.querySelector('#veh-nuevo-tipo-campo').hidden`), false, 'pide el tipo de ruedas');
+      await elegir(p, '#veh-nuevo-ruedas', 16);
+      await p.click('#veh-nuevo-guardar');
+      await p.esperar(`/Vehículo agregado/.test(document.querySelector('#toast-msg').textContent)`, { que: 'vehículo agregado con otra distribución' });
+      assert.deepEqual(filas(env, `select tipo_ruedas, distribucion from public.vehiculos where numero = '778'`), [{ tipo_ruedas: 16, distribucion: null }]);
     }, { http: RPC_RECHAZADA });
   });
 
@@ -134,18 +155,10 @@ export function registrar(env) {
     const montevideo = Number(env.sql(`select ${sucDemo('montevideo')}`));
     await flujo(env, 'mover', 'global', async p => {
       await abrirSucursales(p);
-      // Cancelar: nada cambia y el select vuelve a su valor
+      // Mover no pide confirmación (reversible, docs/14 §5 regla 5): el cambio del select ya lo aplica
       await elegir(p, `#suc-vehiculos tr[data-vehiculo="${veh.id}"] select`, salto);
-      await confirmar(p, 'Mover vehículo');
-      assert.match(await texto(p, '#confirm-msg'), /historial de mediciones se conserva/);
-      await p.click('#confirm-cancel');
-      await p.esperar(`document.querySelector('#suc-vehiculos tr[data-vehiculo="${veh.id}"] select').value === '${montevideo}'`, { que: 'select restablecido' });
-      assert.equal(Number(env.sql(`select sucursal_id from public.vehiculos where id = ${veh.id}`)), montevideo);
-      // Confirmar
-      await elegir(p, `#suc-vehiculos tr[data-vehiculo="${veh.id}"] select`, salto);
-      await confirmar(p, 'Mover vehículo');
-      await p.click('#confirm-ok');
-      await p.esperar(`/Vehículo movido/.test(document.querySelector('#toast-msg').textContent)`, { que: 'vehículo movido' });
+      await p.esperar(`/movido de/.test(document.querySelector('#toast-msg').textContent)`, { que: 'vehículo movido' });
+      assert.equal(await p.eval(`document.querySelector('#modal-confirm').classList.contains('show')`), false, 'mover no abre diálogo de confirmación');
     });
     assert.equal(Number(env.sql(`select sucursal_id from public.vehiculos where id = ${veh.id}`)), salto);
     assert.equal(huella(), antes, 'mediciones, neumáticos, eventos y estado se conservan');
@@ -166,9 +179,7 @@ export function registrar(env) {
     await flujo(env, 'mover-sin-sucursal', 'global', async p => {
       await abrirSucursales(p);
       await elegir(p, `#suc-vehiculos tr[data-vehiculo="${veh.id}"] select`, '');
-      await confirmar(p, 'Mover vehículo');
-      await p.click('#confirm-ok');
-      await p.esperar(`/Vehículo movido/.test(document.querySelector('#toast-msg').textContent)`, { que: 'vehículo movido a sin sucursal' });
+      await p.esperar(`/movido de/.test(document.querySelector('#toast-msg').textContent)`, { que: 'vehículo movido a sin sucursal' });
     });
     assert.equal(env.sql(`select coalesce(sucursal_id::text, 'null') from public.vehiculos where id = ${veh.id}`), 'null');
     assert.equal(huella(), antes);
@@ -240,13 +251,11 @@ export function registrar(env) {
     await flujo(env, 'otra-propia', 'otra', async p => {
       await abrirSucursales(p);
       await p.escribir('#suc-nombre', 'Sucursal Ajena');
-      await p.click('[data-action="sucursalCrear"]');
+      await p.click('#suc-agregar');
       await p.esperar(`[...document.querySelectorAll('#suc-lista input')].some(i => i.value === 'Sucursal Ajena')`, { que: 'sucursal propia' });
       const id = Number(env.sql(`select id from public.sucursales where nombre = 'Sucursal Ajena'`));
       await elegir(p, `#suc-vehiculos tr[data-vehiculo="${otraVeh}"] select`, id);
-      await confirmar(p, 'Mover vehículo');
-      await p.click('#confirm-ok');
-      await p.esperar(`/Vehículo movido/.test(document.querySelector('#toast-msg').textContent)`, { que: 'vehículo propio movido' });
+      await p.esperar(`/movido de/.test(document.querySelector('#toast-msg').textContent)`, { que: 'vehículo propio movido' });
       assert.equal(Number(env.sql(`select sucursal_id from public.vehiculos where id = ${otraVeh}`)), id);
       assert.equal(Number(env.sql(`select cliente_id from public.sucursales where id = ${id}`)), Number(env.sql(`select id from public.clientes where nombre = 'Otra Empresa SA'`)));
     });
@@ -254,16 +263,17 @@ export function registrar(env) {
       'veh', (select json_agg(json_build_object('id', v.id, 'suc', v.sucursal_id) order by v.id) from public.vehiculos v where v.cliente_id = ${DEMO}))`), demoAntes, 'Demo Transportes quedó intacto');
   });
 
-  test('Sucursales (administrador): sin entrada en el panel del cliente y las RPC exigen indicar el cliente', async () => {
+  test('Sucursales (administrador): sin entrada en el panel del cliente y las RPC de escritura le dan 42501 (C2)', async () => {
     await flujo(env, 'admin', 'admin', async p => {
       assert.equal(await p.eval(`!!document.querySelector('.nav-item[data-view="sucursales"]').offsetParent`), false);
       const sinCliente = await rpc(p, 'sucursal_crear', { p_nombre: 'Admin sin cliente' });
-      assert.equal(sinCliente.error && sinCliente.error.code, '22004');
-      const ok = await rpc(p, 'sucursal_crear', { p_nombre: 'Admin E2E', p_cliente_id: Number(env.sql(`select id from public.clientes where nombre = 'Otra Empresa SA'`)) });
-      assert.equal(ok.error, null);
-      assert.equal(ok.data.nombre, 'Admin E2E');
-      const mover = await rpc(p, 'vehiculo_mover_sucursal', { p_vehiculo_id: Number(env.sql(`select id from public.vehiculos where patente = 'DEMO001'`)), p_sucursal_id: ok.data.id });
-      assert.equal(mover.error && mover.error.code, '42501', 'el admin tampoco cruza clientes');
+      assert.equal(sinCliente.error && sinCliente.error.code, '42501');
+      const otra = Number(env.sql(`select id from public.clientes where nombre = 'Otra Empresa SA'`));
+      const crear = await rpc(p, 'sucursal_crear', { p_nombre: 'Admin E2E', p_cliente_id: otra });
+      assert.equal(crear.error && crear.error.code, '42501', 'el equipo Neumet ya no crea sucursales de una empresa');
+      assert.equal(Number(env.sql(`select count(*) from public.sucursales where nombre = 'Admin E2E'`)), 0);
+      const mover = await rpc(p, 'vehiculo_mover_sucursal', { p_vehiculo_id: Number(env.sql(`select id from public.vehiculos where patente = 'DEMO001'`)), p_sucursal_id: 1 });
+      assert.equal(mover.error && mover.error.code, '42501');
     }, { http: RPC_RECHAZADA });
   });
 }

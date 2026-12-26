@@ -2,7 +2,7 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  normalizarQuema, claveQuema, parseKmPrevios, validarOdometroVehiculo, MAX_QUEMA,
+  normalizarQuema, claveQuema, parseKmPrevios, validarOdometroVehiculo, MAX_QUEMA, identificacion, identificacionEnFrase, codigoSinQuema,
 } from '../../assets/js/domain/quema.js';
 
 describe('normalizarQuema', () => {
@@ -39,7 +39,8 @@ describe('parseKmPrevios (km que ya traía el neumático)', () => {
   });
   test('enteros positivos', () => {
     assert.deepEqual(parseKmPrevios(' 45000 '), { ok: true, valor: 45000 });
-    assert.deepEqual(parseKmPrevios('999999999'), { ok: true, valor: 999999999 });
+    assert.deepEqual(parseKmPrevios('1000000'), { ok: true, valor: 1000000 });
+    assert.equal(parseKmPrevios('1000001').ok, false); // un número mal escrito, no un recorrido
   });
   test('rechaza negativos, decimales, notación científica, texto y más de 9 dígitos', () => {
     for (const v of ['-1', '1.5', '1,5', '1e3', 'abc', '1000000000', '+7', '0x10']) {
@@ -67,5 +68,20 @@ describe('validarOdometroVehiculo (dato aparte y opcional)', () => {
   });
   test('rechaza negativos, decimales y texto', () => {
     for (const v of ['-1', '2.5', 'x', '1e3']) assert.equal(validarOdometroVehiculo(v, null).ok, false, v);
+  });
+});
+
+describe('identificacion', () => {
+  test('la quema manda; sin ella, el código rotulado; sin nada, el texto de respaldo', () => {
+    assert.equal(identificacion({ numero_quema: 'Q-1', codigo: '8641' }), 'Q-1');
+    assert.equal(identificacion({ numero_quema: null, codigo: ' 8641 ' }), 'Código 8641');
+    assert.equal(identificacion({ numero_quema: '  ', codigo: '' }), 'Sin quema');
+    assert.equal(identificacion(null, '—'), '—');
+    assert.equal(codigoSinQuema({ numero_quema: 'Q-1', codigo: '8641' }), '');
+  });
+  test('en frase', () => {
+    assert.equal(identificacionEnFrase({ numero_quema: 'Q-1' }), 'quema Q-1');
+    assert.equal(identificacionEnFrase({ codigo: '8641' }), 'código 8641');
+    assert.equal(identificacionEnFrase({}), '');
   });
 });

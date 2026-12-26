@@ -1,6 +1,7 @@
 // Diagrama del vehículo visto desde arriba: disposición de ruedas, geometría y escala de color por desgaste.
 // Funciones PURAS (sin DOM ni red). Tests: tests/unit/vehiculo-detalle.test.mjs
 import { MED_CFG } from './camion.js';
+import { buscarDistribucion } from './distribucion.js';
 
 export const POS_AUXILIO = 99;
 
@@ -19,12 +20,18 @@ const LADOS = {
 
 const normPos = posiciones => [...new Set((posiciones || []).map(Number).filter(p => Number.isInteger(p) && p >= 1 && p <= 99))].sort((a, b) => a - b);
 
-// Eje (1 = delantero) al que pertenece una posición; 0 = auxilio. Mapeo estándar (tipo 16): 1-2 eje 1, 3-6 eje 2,
-// 7-10 eje 3, 11-14 eje 4, 15-16 eje 5; posiciones 17..98 forman ejes duales extra de a 4.
-export function ejeDePosicion(pos) {
+// Eje (1 = delantero) al que pertenece una posición; 0 = auxilio. Con una distribución del catálogo (p. ej. '8x2') el eje
+// sale del diagrama, que es lo que ve el operario: en un 8x2 la posición 9 es del eje 4. Sin tipo, o con 10/16, el mapeo
+// estándar (tipo 16): 1-2 eje 1, 3-6 eje 2, 7-10 eje 3, 11-14 eje 4, 15-16 eje 5; posiciones 17..98 forman ejes duales de a 4.
+export function ejeDePosicion(pos, tipo) {
   const p = Number(pos);
   if (!Number.isInteger(p) || p < 1) return null;
   if (p === POS_AUXILIO) return 0;
+  if (typeof tipo === 'string' && buscarDistribucion(tipo)) {
+    // Misma fuente que dibuja el diagrama (layoutRuedas), para que el eje de un dato coincida con el que se ve.
+    const r = layoutRuedas([], tipo).ruedas.find(x => x.posicion === p);
+    return r ? r.eje : null;
+  }
   if (p <= 2) return 1;
   if (p <= 14) return 2 + Math.floor((p - 3) / 4);
   if (p <= 16) return 5;
@@ -44,6 +51,7 @@ function rueda(posicion, eje, codigo, presentes, dual) {
 
 /**
  * Mapeo posición -> (eje, lado, interna/externa) para un vehículo.
+ *  - Con distribución del catálogo (tipo = «6x2»): ejes de la distribución; posiciones fuera de ella se agregan como ejes extra.
  *  - Base: MED_CFG según tipo_ruedas. Con tipo 10 y alguna posición 11..98 presente se usa la disposición de 16
  *    (igual que el RPC de ingesta, que crea el vehículo con 16 si alguna posición > 10). Cualquier otro tipo -> 10.
  *  - Siempre se dibuja el chasis completo del tipo (las ruedas sin dato salen en gris, `presente: false`).
@@ -55,12 +63,26 @@ function rueda(posicion, eje, codigo, presentes, dual) {
 export function layoutRuedas(posiciones, tipo) {
   const pos = normPos(posiciones);
   const presentes = new Set(pos);
-  const tipoEf = (Number(tipo) === 16 || pos.some(p => p >= 11 && p <= 98)) ? 16 : 10;
-  const ejes = MED_CFG[String(tipoEf)].map((cfg, i) => ({
-    eje: i + 1,
-    dual: !cfg.single,
-    ruedas: cfg.positions.map(p => rueda(p.pos, i + 1, p.side, presentes, !cfg.single)),
-  }));
+  // `tipo` es tipo_ruedas (10 o 16) o, si el vehículo la tiene definida, el código de su distribución («6x2»; ver tipoLayout).
+  // Con distribución los ejes salen del catálogo, en posiciones consecutivas de adelante hacia atrás (S = 2 ruedas, D = 4).
+  const dist = typeof tipo === 'string' ? buscarDistribucion(tipo) : null;
+  let tipoEf, ejes;
+  if (dist) {
+    tipoEf = dist.ruedas <= 10 ? 10 : 16;
+    let sig = 1;
+    ejes = [...dist.ejes].map((e, i) => {
+      const dual = e === 'D';
+      const cods = dual ? ['LL', 'LR', 'RL', 'RR'] : ['L', 'R'];
+      return { eje: i + 1, dual, ruedas: cods.map(c => rueda(sig++, i + 1, c, presentes, dual)) };
+    });
+  } else {
+    tipoEf = (Number(tipo) === 16 || pos.some(p => p >= 11 && p <= 98)) ? 16 : 10;
+    ejes = MED_CFG[String(tipoEf)].map((cfg, i) => ({
+      eje: i + 1,
+      dual: !cfg.single,
+      ruedas: cfg.positions.map(p => rueda(p.pos, i + 1, p.side, presentes, !cfg.single)),
+    }));
+  }
   const conocidas = new Set(ejes.flatMap(e => e.ruedas.map(r => r.posicion)));
   const extra = pos.filter(p => p < POS_AUXILIO && !conocidas.has(p));
   for (let i = 0; i < extra.length; i += 4) {
@@ -77,7 +99,8 @@ export function layoutRuedas(posiciones, tipo) {
 }
 
 // ── Geometría (unidades del viewBox; frente hacia arriba) ──
-export const GEO = { ancho: 300, rueda: { w: 30, h: 52 }, pasoEje: 88, chasisX: 105, chasisAncho: 90, margen: 14, cabina: 46, hueco: 4 };
+// Una unidad = 1 px con el SVG a su ancho máximo: así los textos del diagrama miden lo que dicen sus estilos.
+export const GEO = { ancho: 320, rueda: { w: 40, h: 66 }, pasoEje: 110, chasisX: 112, chasisAncho: 96, margen: 16, cabina: 56, hueco: 4 };
 
 /**
  * Coordenadas de cada rueda para dibujar el layout. Devuelve { ancho, alto, chasis, cabina, ejes: [{eje, y}],
@@ -119,49 +142,42 @@ export function umbralesDe(row) {
   return u;
 }
 
-// Paleta apagada (salvia, ámbar suave, terracota, rojo, vino) en armonía con la marca; el estado nunca depende solo del color.
-export const COLORES = {
-  verde: [156, 190, 160], amarillo: [238, 208, 130], naranja: [230, 165, 120], rojo: [212, 118, 106], rojoIntenso: [140, 62, 70],
-};
-const mezcla = (a, b, t) => a.map((c, i) => Math.round(c + (b[i] - c) * t));
-const aHex = rgb => '#' + rgb.map(c => c.toString(16).padStart(2, '0')).join('');
+// Un color discreto por nivel, con los trazos de tokens.css (`--est-*-stroke`): el mini de Inicio y Alertas y el diagrama
+// del detalle se leen igual. Sin degradé: un tramo, un color (decisión del 2026-11-27). El estado nunca depende solo del
+// color: el diagrama y las alertas llevan símbolo y texto. tests/unit/vehiculo-detalle.test.mjs compara estos hex con tokens.css.
+export const COLOR_NIVEL = Object.freeze({ ok: '#4F6B26', bajo: '#B9791A', critico: '#C2570C', retiro: '#B3362A' });
+const aRgb = hex => [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16));
 
-// Nivel de la rueda según los mm medios: 'ok' (>= bajo) · 'bajo' · 'critico' (< crítico) · 'retiro' (<= retiro) · 'sin_datos'.
+// Nivel de la rueda según los mm medios: 'ok' (>= bajo) · 'bajo' · 'critico' (< crítico) · 'retiro' (< retiro) · 'sin_datos'.
+// La base usa < umbral_retiro_mm para «desgaste límite»: 3,0 mm es «mayor desgaste», 2,99 es límite.
 export function nivelDesgaste(mm, u) {
   if (mm === null || mm === undefined || mm === '' || !Number.isFinite(Number(mm))) return 'sin_datos';
   const v = Number(mm);
-  if (v <= u.retiro) return 'retiro';
+  if (v < u.retiro) return 'retiro';
   if (v < u.critico) return 'critico';
   if (v < u.bajo) return 'bajo';
   return 'ok';
 }
 
 /**
- * Color continuo para los mm medios y los umbrales del cliente (u = { bajo, critico, retiro }):
- *   >= bajo            verde pleno
- *   [critico, bajo)    amarillo (justo bajo `bajo`) -> naranja (en `critico`)
- *   (retiro, critico)  naranja -> rojo
- *   <= retiro          rojo intenso
+ * Color del tramo que corresponde a los mm medios según los umbrales del cliente (u = { bajo, critico, retiro }):
+ * bueno (verde), poco (ámbar), mayor (naranja) o límite (rojo), según COLOR_NIVEL.
  * Devuelve { hex, nivel, rgb }. Sin dato: hex null (la vista dibuja gris con patrón).
  */
 export function colorDesgaste(mm, u) {
   const nivel = nivelDesgaste(mm, u);
   if (nivel === 'sin_datos') return { hex: null, nivel, rgb: null };
-  const v = Number(mm);
-  let rgb;
-  if (nivel === 'ok') rgb = COLORES.verde;
-  else if (nivel === 'retiro') rgb = COLORES.rojoIntenso;
-  else if (v >= u.critico) rgb = mezcla(COLORES.amarillo, COLORES.naranja, (u.bajo - v) / (u.bajo - u.critico));
-  else rgb = mezcla(COLORES.naranja, COLORES.rojo, (u.critico - v) / (u.critico - u.retiro));
-  return { hex: aHex(rgb), nivel, rgb };
+  return { hex: COLOR_NIVEL[nivel], nivel, rgb: aRgb(COLOR_NIVEL[nivel]) };
 }
 
-// Símbolo y texto de estado (nunca solo color).
+// Símbolo y texto de estado (nunca solo color). Las claves son niveles internos del diagrama; las etiquetas reflejan
+// las categorías de producto (docs/15, apéndice T de docs/08) con los nombres de estado-desgaste.js (no se importa de allí:
+// ese módulo depende de este y el ciclo rompería la constante; tests/unit/renombres-estados.test.mjs verifica que coinciden).
 export const NIVEL_INFO = {
-  ok: { simbolo: '✓', texto: 'OK' },
-  bajo: { simbolo: '▲', texto: 'Desgaste bajo' },
-  critico: { simbolo: '✕', texto: 'Crítico' },
-  retiro: { simbolo: '■', texto: 'Retirar' },
+  ok: { simbolo: '✓', texto: 'Buen estado' },
+  bajo: { simbolo: '▲', texto: 'Poco desgaste' },
+  critico: { simbolo: '◆', texto: 'Mayor desgaste' },
+  retiro: { simbolo: '×', texto: 'Desgaste límite' },
   sin_datos: { simbolo: '–', texto: 'Sin datos' },
 };
 
@@ -181,12 +197,13 @@ export function colorTexto(rgb) {
   return contraste(rgb, TEXTO_CLARO) >= contraste(rgb, TEXTO_OSCURO) ? '#ffffff' : '#000000';
 }
 
-// Muestras para la leyenda: mm representativos de cada tramo.
+// Muestras para la leyenda: un rango por tramo. El color sale de la clave, no de un mm de muestra: el mm del tramo de
+// límite (= retiro) cae en «mayor» por la regla de nivelDesgaste (< retiro), y la leyenda tiene que mostrar rojo.
 export function muestrasLeyenda(u) {
   return [
-    { clave: 'ok', mm: u.bajo, rango: `≥ ${u.bajo} mm` },
-    { clave: 'bajo', mm: (u.bajo + u.critico) / 2, rango: `${u.critico} – ${u.bajo} mm` },
-    { clave: 'critico', mm: (u.critico + u.retiro) / 2, rango: `${u.retiro} – ${u.critico} mm` },
-    { clave: 'retiro', mm: u.retiro, rango: `≤ ${u.retiro} mm` },
-  ].map(m => ({ ...m, ...colorDesgaste(m.mm, u), ...NIVEL_INFO[m.clave] }));
+    { clave: 'ok', rango: `≥ ${u.bajo} mm` },
+    { clave: 'bajo', rango: `${u.critico} – ${u.bajo} mm` },
+    { clave: 'critico', rango: `${u.retiro} – ${u.critico} mm` },
+    { clave: 'retiro', rango: `< ${u.retiro} mm` },
+  ].map(m => ({ ...m, nivel: m.clave, hex: COLOR_NIVEL[m.clave], rgb: aRgb(COLOR_NIVEL[m.clave]), ...NIVEL_INFO[m.clave] }));
 }

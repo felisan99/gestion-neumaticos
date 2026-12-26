@@ -9,11 +9,17 @@
 <script src="/tests/smoke/cambio.flow.js"></script>
 <script src="/tests/smoke/stock.flow.js"></script>
 <script src="/tests/smoke/precios.flow.js"></script>
+<script src="/tests/smoke/reca.flow.js"></script>
+<script src="/tests/smoke/balance.flow.js"></script>
 <script src="/tests/smoke/montar.flow.js"></script>
 <script src="/tests/smoke/calidad.flow.js"></script>
 <script src="/tests/smoke/seccionales.flow.js"></script>
+<script src="/tests/smoke/empresa.flow.js"></script>
+<script src="/tests/smoke/asistente.flow.js"></script>
 <script src="/tests/smoke/inicio.flow.js"></script>
 <script src="/tests/smoke/sinacceso.flow.js"></script>
+<script src="/tests/smoke/arranque.flow.js"></script>
+<script src="/tests/smoke/trabajos.flow.js"></script>
 <script src="/tests/visual/scenes.js"></script>
 <script>
 // Carga adminpanel/index.html en un iframe (srcdoc), sustituye el CDN de supabase por tests/smoke/stub.js
@@ -26,15 +32,17 @@
   var cliMode=/[?&]cliente=1/.test(location.search);
   try{
     var src=await (await fetch('/adminpanel/index.html')).text();
-    src=src.replace(/<script[^>]*supabase[^>]*><\/script>/,'<script src="/tests/smoke/stub.js"><\/script><script src="/tests/smoke/clientes.fixture.js"><\/script><script src="/tests/smoke/salud.fixture.js"><\/script><script src="/tests/smoke/ciclo.fixture.js"><\/script><script src="/tests/smoke/flota.fixture.js"><\/script><script src="/tests/smoke/seccionales.fixture.js"><\/script><script src="/tests/smoke/vehiculo.fixture.js"><\/script><script src="/tests/smoke/trazas.fixture.js"><\/script><script src="/tests/smoke/stock.fixture.js"><\/script><script src="/tests/smoke/montar.fixture.js"><\/script><script src="/tests/smoke/privilegios.fixture.js"><\/script>')
+    src=src.replace(/<script[^>]*supabase[^>]*><\/script>/,'<script src="/tests/smoke/stub.js"><\/script><script src="/tests/smoke/clientes.fixture.js"><\/script><script src="/tests/smoke/salud.fixture.js"><\/script><script src="/tests/smoke/ciclo.fixture.js"><\/script><script src="/tests/smoke/flota.fixture.js"><\/script><script src="/tests/smoke/seccionales.fixture.js"><\/script><script src="/tests/smoke/vehiculo.fixture.js"><\/script><script src="/tests/smoke/trazas.fixture.js"><\/script><script src="/tests/smoke/stock.fixture.js"><\/script><script src="/tests/smoke/montar.fixture.js"><\/script><script src="/tests/smoke/privilegios.fixture.js"><\/script><script src="/tests/smoke/empresa.fixture.js"><\/script><script src="/tests/smoke/arranque.fixture.js"><\/script><script src="/tests/smoke/asistente.fixture.js"><\/script><script src="/tests/smoke/trabajos.fixture.js"><\/script>')
            .replace('<head>','<head><base href="/adminpanel/">');
+    // Escena sinmodulos: sin el módulo principal (main.js) no hay JS del panel: solo corre el HTML y la CSS de index.html.
+    if(/[?&]escena=sinmodulos/.test(location.search)) src=src.replace(/<script type="module"[^>]*><\/script>/g,'');
     var fr=document.createElement('iframe');
     var vw=(location.search.match(/[?&]vw=(\d+)/)||[])[1]||1400, vh=(location.search.match(/[?&]vh=(\d+)/)||[])[1]||900;
     if(/[?&]shot=/.test(location.search)) document.body.style.margin='0';
     fr.style.cssText='width:'+vw+'px;height:'+vh+'px;border:0;display:block';
     document.body.appendChild(fr);
     // Errores durante la carga de los módulos: hook inyectado antes de los scripts. Congela Date (hora fija) para que las firmas de texto sean deterministas.
-    src=src.replace('<head>','<head><script>(function(){var R=Date,F=R.UTC(2026,5,15,12,0,0);function FD(){if(!(this instanceof FD))return new R(F).toString();return arguments.length?new (Function.prototype.bind.apply(R,[null].concat([].slice.call(arguments))))():new R(F);}FD.prototype=R.prototype;FD.now=function(){return F};FD.UTC=R.UTC;FD.parse=R.parse;window.Date=FD;})();window.addEventListener("error",function(e){parent.__fail("onerror: "+e.message)});window.addEventListener("error",function(e){var t=e.target;if(t&&t.tagName&&t!==window)parent.__fail("recurso no cargado: "+(t.src||t.href))},true);window.addEventListener("unhandledrejection",function(e){parent.__fail("unhandledrejection: "+(e.reason&&e.reason.message||e.reason))});var __ce=console.error;console.error=function(){parent.__fail("console.error: "+Array.prototype.join.call(arguments," "));__ce.apply(console,arguments)};<\/script>');
+    src=src.replace('<head>','<head><script>(function(){var R=Date,F=R.UTC(2026,5,15,12,0,0);function FD(){if(!(this instanceof FD))return new R(F).toString();return arguments.length?new (Function.prototype.bind.apply(R,[null].concat([].slice.call(arguments))))():new R(F);}FD.prototype=R.prototype;FD.now=function(){return F};FD.UTC=R.UTC;FD.parse=R.parse;window.Date=FD;})();if(/[?&]arranque=1/.test(parent.location.search)){var V=window.__vistos={cargando:false,login:false,sinAcceso:false,app:false},ID={"cargando-screen":"cargando","login-screen":"login","sin-acceso-screen":"sinAcceso",app:"app"};var chk=function(){if(![].some.call(document.styleSheets,function(s){return s.href&&s.href.indexOf("/styles.css")>-1}))return;for(var i in ID){var e=document.getElementById(i);if(e&&e.getClientRects().length)V[ID[i]]=true}};new MutationObserver(chk).observe(document,{subtree:true,childList:true,attributes:true});setInterval(chk,5)}window.addEventListener("error",function(e){parent.__fail("onerror: "+e.message)});window.addEventListener("error",function(e){var t=e.target;if(t&&t.tagName&&t!==window)parent.__fail("recurso no cargado: "+(t.src||t.href))},true);window.addEventListener("unhandledrejection",function(e){parent.__fail("unhandledrejection: "+(e.reason&&e.reason.message||e.reason))});var __ce=console.error;console.error=function(){parent.__fail("console.error: "+Array.prototype.join.call(arguments," "));__ce.apply(console,arguments)};<\/script>');
     // Con ?end=<vista> o ?shot=<escena> (capturas) se desactivan transiciones/animaciones para que el PNG sea reproducible.
     // Sin esto, Chrome con tiempo virtual puede fotografiar el menú a mitad de la transición (con el ítem anterior aún resaltado).
     if(/[?&](end|shot)=/.test(location.search)) src=src.replace('</head>','<style>*{transition:none!important;animation:none!important}</style></head>');
@@ -48,17 +56,35 @@
     var nav=function(v){ return click($('.nav-item[data-view="'+v+'"]'),'nav '+v); };
     await sleep(600);
     var sinAcceso=/[?&](sinperfil|api)=1/.test(location.search);
-    if($('#app').classList.contains('hidden') && !sinAcceso && !/[?&]nosession=1/.test(location.search)) fail('la app no salio del login');
+    if($('#app').classList.contains('hidden') && !sinAcceso && !/[?&](nosession=1|roto=1|colgada=\w+|escena=\w+)/.test(location.search)) fail('la app no salio del login');
 
+    if(/[?&]arranque=1/.test(location.search)){
+      // Qué se ve mientras se resuelve la sesión (tests/smoke/arranque.flow.js)
+      await window.arranqueFlow(w,d,sleep,fail,log);
+      throw new Error('__done');
+    }
     if(sinAcceso && !/[?&]shot=/.test(location.search)){
       // Sesión sin perfil o con rol api: solo «Sin acceso» (tests/smoke/sinacceso.flow.js)
       await window.sinAccesoFlow(w,d,sleep,fail,log);
+      throw new Error('__done');
+    }
+    if(/[?&]empresa=1/.test(location.search) && !/[?&]shot=/.test(location.search)){
+      // Pantalla Empresa (F10 PR 4): administrador de empresa = ?cliente=1; usuario de sucursal = ?secuser=1; equipo Neumet = sin cliente (tests/smoke/empresa.flow.js)
+      if(cliMode && !/[?&]secuser=1/.test(location.search)) await window.empresaFlow(w,d,sleep,fail,log);
+      else await window.empresaBloqueadaFlow(w,d,sleep,fail,log,cliMode?'sucursal':'neumet');
+      log.push('handlers-inline='+d.querySelectorAll('[onclick],[onchange],[oninput],[onsubmit]').length);
       throw new Error('__done');
     }
     var shotName=(location.search.match(/[?&]shot=([a-z0-9-]+)/)||[])[1];
     if(shotName){
       // Modo capturas (tests/visual/run.sh): deja la vista pedida en pantalla; el PNG lo saca Chrome (tests/visual/scenes.js)
       await window.visualScene(shotName,w,d,sleep,fail,log,cliMode);
+      throw new Error('__done');
+    }
+    if(/[?&]asistente=1/.test(location.search)){
+      // Asistente de reportes (docs/24 §2): administrador de empresa (?cliente=1), usuario de sucursal (?cliente=1&secuser=1) y equipo Neumet (sin cliente): tests/smoke/asistente.flow.js
+      nav('reportes');
+      await window.asistenteFlow(w,d,sleep,fail,log,!cliMode?'neumet':(/[?&]secuser=1/.test(location.search)?'sucursal':'cliente'));
       throw new Error('__done');
     }
     if(/[?&]reportes=1/.test(location.search)){
@@ -101,8 +127,21 @@
     if(/[?&]detalle=1/.test(location.search)){
       // Vehículos como cliente: buscador + detalle con diagrama (vehiculo.fixture.js): tests/smoke/vehiculo.flow.js
       // Con ?montar=1: coche sin neumáticos, montar y retirar (montar.fixture.js): tests/smoke/montar.flow.js
-      if(/[?&]montar=1/.test(location.search)) await window.montarFlow(w,d,sleep,fail,log);
+      if(/[?&]montar=1/.test(location.search)) await (/[?&]secuser=1/.test(location.search) ? window.montarSucursalFlow : window.montarFlow)(w,d,sleep,fail,log);
+      else if(!cliMode) await window.detalleAdminFlow(w,d,sleep,fail,log); // equipo Neumet: solo mira (tests/smoke/vehiculo.flow.js)
       else await window.detalleFlow(w,d,sleep,fail,log);
+      log.push('handlers-inline='+d.querySelectorAll('[onclick],[onchange],[oninput],[onsubmit]').length);
+      throw new Error('__done');
+    }
+    if(/[?&]alertas=1/.test(location.search)){
+      // Contraparte positiva del PR 10: el cliente conserva reconocer, silenciar y resolver (tests/smoke/flota.flow.js)
+      await window.alertasClienteFlow(w,d,sleep,fail,log);
+      log.push('handlers-inline='+d.querySelectorAll('[onclick],[onchange],[oninput],[onsubmit]').length);
+      throw new Error('__done');
+    }
+    if(/[?&]trabajos=1/.test(location.search)){
+      // Trabajos de la semana e inspecciones (trabajos.fixture.js): tests/smoke/trabajos.flow.js
+      await window.trabajosFlow(w,d,sleep,fail,log);
       log.push('handlers-inline='+d.querySelectorAll('[onclick],[onchange],[oninput],[onsubmit]').length);
       throw new Error('__done');
     }
@@ -114,6 +153,7 @@
     }
     await window.inicioFlow(w,d,sleep,fail,log,cliMode);
     await window.calidadListaFlow(w,d,sleep,fail,log,cliMode); // aviso de Inicio y lista de revisión: tests/smoke/calidad.flow.js
+    await window.recauchutadoFlow(w,d,sleep,fail,log,cliMode,/[?&]secuser=1/.test(location.search)); // Recauchutado por rol: tests/smoke/reca.flow.js
     var views=cliMode?['vehiculos','mediciones']:['clientes','balance','vehiculos','dispositivos','mediciones'];
     for(var i=0;i<views.length;i++){
       nav(views[i]); await sleep(500);
@@ -122,10 +162,9 @@
       if(!$('#view-'+views[i]).classList.contains('active')) fail('vista no activa: '+views[i]);
       log.push(views[i]+': filas='+d.querySelectorAll('#view-'+views[i]+' tbody tr, #view-'+views[i]+' .dash-fleet-card').length+' texto='+sig($('#view-'+views[i]).textContent.replace(/\s+/g,' ')));
     }
-    var modals=cliMode?[['vehiculos','openVehiculoModal','modal-vehiculo','closeVehiculoModal']]:[
+    var modals=cliMode?[]:[
       ['clientes','openClienteModal','modal-cliente','closeClienteModal'],
       ['balance','openGastoModal','modal-gasto','closeGastoModal'],
-      ['vehiculos','openVehiculoModal','modal-vehiculo','closeVehiculoModal'],
       ['dispositivos','openDispositivoModal','modal-dispositivo','closeDispositivoModal']
     ];
     for(var j=0;j<modals.length;j++){
@@ -133,38 +172,33 @@
       nav(m[0]); await sleep(400);
       if(click(act(m[1]),m[1])){ await sleep(400);
         if(!$('#'+m[2]).classList.contains('show')) fail('modal no abierto: '+m[2]);
-        if(m[2]==='modal-vehiculo'){
-          // El vehículo se identifica por su número de coche (vehiculos.nombre): un solo campo, sin "Nombre del vehículo".
-          var ln=$('#modal-vehiculo label[for="vf-nombre"]');
-          if(!ln||ln.textContent.trim()!=='Número de coche') fail('vehiculo: la etiqueta del campo debe ser "Número de coche": '+(ln&&ln.textContent));
-          if($('#vf-numero')) fail('vehiculo: sobra el campo separado de número');
-          if($('#vf-nombre').placeholder!=='106') fail('vehiculo: placeholder del número de coche: '+$('#vf-nombre').placeholder);
-          if(/Nombre del vehículo/.test($('#modal-vehiculo').textContent)) fail('vehiculo: aparece "Nombre del vehículo"');
-        }
         click(act(m[3]),m[3]); await sleep(100);
         if($('#'+m[2]).classList.contains('show')) fail('modal no cerrado: '+m[2]);
       }
     }
     nav('stock'); await sleep(500);
     log.push('stock filas='+d.querySelectorAll('#tbody-stock tr').length);
-    if(cliMode){
-      // Stock de solo lectura para el cliente: sin alta, edición ni baja
-      var stockAcc=Array.prototype.some.call(d.querySelectorAll('#view-stock [data-action="openStockModal"]'),function(b){ return b.getClientRects().length>0; });
-      if(stockAcc) fail('stock(cliente): ve el alta de compras');
-      if(d.querySelectorAll('#tbody-stock button[data-sa]').length) fail('stock(cliente): ve botones de editar/eliminar');
-    } else if(click(act('openStockModal'),'openStockModal')){ await sleep(400);
-      if(!$('#modal-stock').classList.contains('show')) fail('modal-stock no abierto');
-      click(act('closeStockModal'),'closeStockModal'); }
+    // Lotes anteriores de solo lectura para todos (docs/17 PR 9): ni alta de compras ni editar/eliminar, ni su modal.
+    if(d.querySelector('#view-stock [data-action="openStockModal"]')||$('#modal-stock')) fail('stock: queda el alta de compras (lotes)');
+    if(d.querySelectorAll('#tbody-stock button[data-sa]').length) fail('stock: ve botones de editar/eliminar lotes');
+    // Vehículos: sin alta, edición ni baja; el equipo Neumet solo abre detalle y ciclo de vida (tests/smoke/ciclo.flow.js)
     nav('vehiculos'); await sleep(500);
-    var nb=d.querySelector('#tbody-vehiculos [data-va="neum"],#tbody-vehiculos [data-action="openNeumaticosModal"], #tbody-vehiculos [onclick*="openNeumaticosModal"]');
-    if(nb){ nb.click(); await sleep(600);
-      if(!$('#modal-neumaticos').classList.contains('show')) fail('modal-neumaticos no abierto');
-      var tire=d.querySelector('#modal-neumaticos svg g[cursor="pointer"], #modal-neumaticos svg g[style*="cursor"]');
-      if(tire){ tire.dispatchEvent(new w.MouseEvent('click',{bubbles:true})); await sleep(300); log.push('neum-panel-len='+$('#neum-detail-panel').innerHTML.length); }
-      else log.push('sin rueda clicable; svg-nodos='+d.querySelectorAll('#neum-assign-svg *').length);
-      click(act('closeNeumaticosModal'),'closeNeumaticosModal'); await sleep(100);
-    } else log.push('sin boton neumaticos en fila');
+    if(d.querySelector('#tbody-vehiculos [data-va="edit"],#tbody-vehiculos [data-va="del"],#tbody-vehiculos [data-va="neum"]')) fail('vehiculos: quedan botones de editar, eliminar o neumáticos');
+    if($('#modal-neumaticos')) fail('vehiculos: queda el editor de neumáticos del equipo Neumet');
+    if(!cliMode && (!/\d+ ruedas/.test($('#tbody-vehiculos').textContent) || /WHL/.test($('#tbody-vehiculos').textContent))) fail('vehiculos: el tipo de vehículo debe decir «N ruedas», no «WHL»: '+$('#tbody-vehiculos').textContent.replace(/\s+/g,' ').slice(0,160));
     nav('mediciones'); await sleep(500);
+    // Elegir un neumático dibuja su historial: el gráfico fallaba con «svgEl is not a function».
+    var mc=$('#med-cliente-select');
+    if(!cliMode){ mc.value=mc.options[1].value; mc.dispatchEvent(new w.Event('change',{bubbles:true})); await sleep(700); }
+    var mv=$('#med-vehiculo-select');
+    if(mv.options.length>1){
+      mv.value=mv.options[1].value; mv.dispatchEvent(new w.Event('change',{bubbles:true})); await sleep(900);
+      var rueda=d.querySelector('#med-truck-svg g[cursor="pointer"]');
+      if(!rueda) fail('mediciones: diagrama sin ruedas');
+      else { rueda.dispatchEvent(new w.MouseEvent('click',{bubbles:true})); await sleep(900);
+        if(!d.querySelector('#med-chart-svg text')) fail('mediciones: el gráfico del neumático no se dibujó');
+        else log.push('mediciones: grafico del neumatico ok'); }
+    } else log.push('mediciones: sin vehiculos para el grafico');
     var dm=d.querySelector('[data-mode="device"],[data-mode="dispositivo"]');
     if(dm){ dm.click(); await sleep(600); } else log.push('sin tab modo dispositivo');
     var di=d.querySelector('#med-device-list .device-item');
@@ -175,9 +209,11 @@
     // --- clientes (alta con/sin contraseña, baja lógica): tests/smoke/clientes.flow.js ---
     if(!cliMode) await window.clientesFlow(w,d,sleep,fail,log);
     if(!cliMode) await window.cicloFlow(w,d,sleep,fail,log);
-    await window.cambioFlow(w,d,sleep,fail,log); // admin y cliente: tests/smoke/cambio.flow.js
+    if(cliMode) await window.cicloEmpresaFlow(w,d,sleep,fail,log); // administrador de empresa (con entrada) y usuario de sucursal (sin ella): ciclo de vida desde el detalle (tests/smoke/ciclo.flow.js)
+    if(cliMode) await window.cambioFlow(w,d,sleep,fail,log); // administrador de empresa y de sucursal (el equipo Neumet no escribe; su guarda se prueba en detalle-admin): tests/smoke/cambio.flow.js
     await window.stockFlow(w,d,sleep,fail,log,cliMode,/[?&]secuser=1/.test(location.search)); // stock de cubiertas y buscador: tests/smoke/stock.flow.js
     await window.preciosFlow(w,d,sleep,fail,log,cliMode,/[?&]secuser=1/.test(location.search)); // precios solo admin y perfil global: tests/smoke/precios.flow.js
+    await window.balanceFlow(w,d,sleep,fail,log,cliMode); // Balance sobre las RPC del precio mensual: tests/smoke/balance.flow.js
     // --- fin clientes ---
     // --- salud de dispositivos y ficha de cliente: tests/smoke/salud.flow.js ---
     await window.saludFlow(w,d,sleep,fail,log,cliMode);

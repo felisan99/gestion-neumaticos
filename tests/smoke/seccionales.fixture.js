@@ -71,6 +71,10 @@
           else { store[table] = store[table].filter(function(r){ return rows.indexOf(r) === -1; }); out = { data: null, error: null }; }
         } else if (op === 'single') out = { data: rows[0] || null, error: null };
         else out = { data: rows, error: null };
+        // fx.clonar: como PostgREST, la lectura devuelve COPIAS; sin esto la lista de la vista y la RPC simulada comparten objetos y una lista vieja nunca se ve.
+        if (fx.clonar && out.data) out = { data: JSON.parse(JSON.stringify(out.data)), error: out.error };
+        // fx.selectDelay (ms): lectura lenta de la lista de vehículos de Sucursales
+        if (op === 'select' && table === 'vehiculos' && fx.selectDelay) return new Promise(function(ok){ setTimeout(function(){ ok(out); }, fx.selectDelay); }).then(res, rej);
         return Promise.resolve(out).then(res, rej);
       }
     };
@@ -95,16 +99,35 @@
         },
         vehiculo_crear: function(){
           if (store.vehiculos.some(function(v){ return v.cliente_id === 1 && v.numero === args.p_numero; })) return { code: '23505', message: 'duplicate key value violates unique constraint "vehiculos_cliente_numero_uk"' };
-          store.vehiculos.push({ id: ++seq, cliente_id: 1, nombre: 'Coche ' + args.p_numero, numero: args.p_numero, patente: args.p_patente, sucursal_id: args.p_sucursal_id, activo: true });
+          store.vehiculos.push({ id: ++seq, cliente_id: 1, nombre: 'Coche ' + args.p_numero, numero: args.p_numero, patente: args.p_patente, sucursal_id: args.p_sucursal_id, tipo_ruedas: args.p_tipo_ruedas || 10, distribucion: args.p_distribucion || null, activo: true });
         },
         vehiculo_mover_sucursal: function(){ store.vehiculos.forEach(function(v){ if (v.id === args.p_vehiculo_id) v.sucursal_id = args.p_sucursal_id; }); }
       }[name];
       if (!h) return rpcBase.apply(this, arguments);
       fx.rpcs.push({ name: name, args: args });
       var e = h();
-      return Promise.resolve({ data: e ? null : (name === 'vehiculo_crear' ? { id: seq, cliente_id: 1 } : {}), error: e || null });
+      var out = { data: e ? null : (name === 'vehiculo_crear' ? { id: seq, cliente_id: 1 } : {}), error: e || null };
+      // fx.rpcDelay (ms) simula una RPC lenta para probar operaciones superpuestas
+      // fx.rpcDelayFn(name, args) -> ms por llamada (una RPC colgada para un vehículo y las demás rápidas)
+      var ms = fx.rpcDelayFn ? fx.rpcDelayFn(name, args) : fx.rpcDelay;
+      return ms ? new Promise(function(ok){ setTimeout(function(){ ok(out); }, ms); }) : Promise.resolve(out);
     };
     c.from = function(t){
+      // ?colgada=perfiles: la consulta del perfil nunca responde; ?colgada=lanza: lanza una excepción (red caída).
+      // ?colgada=tardia: responde bien pero a los 9,5 s, pasado el tope de 8 s (no debe mostrar el panel).
+      if (t === 'perfiles' && /[?&]colgada=tardia/.test(window.parent.location.search)) {
+        var real = MQ(t), ht = {};
+        ['select', 'eq', 'maybeSingle'].forEach(function(m){ ht[m] = function(){ real = real[m].apply(real, arguments); return ht; }; });
+        ht.then = function(ok, ko){ return new Promise(function(r){ setTimeout(r, 9500); }).then(function(){ return real; }).then(ok, ko); };
+        return ht;
+      }
+      if (t === 'perfiles' && /[?&]colgada=(perfiles|lanza)/.test(window.parent.location.search)) {
+        var colgada = /colgada=perfiles/.test(window.parent.location.search), h = {};
+        ['select', 'eq'].forEach(function(m){ h[m] = function(){ return h; }; });
+        h.maybeSingle = function(){ return h; };
+        h.then = function(ok, ko){ return colgada ? new Promise(function(){}) : Promise.reject(new Error('red caida')).then(ok, ko); };
+        return h;
+      }
       if (t === 'sucursales' || t === 'perfiles') return MQ(t);
       var q = from(t);
       if (t !== 'vehiculos' && t !== 'dispositivos') return q;

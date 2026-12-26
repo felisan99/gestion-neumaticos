@@ -23,7 +23,7 @@ Estilo de la documentación: impersonal, en infinitivo, sin segunda persona (ver
 
 Un taller o gestor de flota mide cada neumático con el calibre; el desgaste queda registrado por neumático y por vehículo, y el panel indica qué requiere atención y cuándo conviene cambiar o rotar.
 
-Cada medición guarda tres lecturas en milímetros, una por huella de la banda: `mm1` interno, `mm2` centro y `mm3` externo; `promedio` es la media de las tres. Los umbrales por defecto son: OK desde 8 mm, desgaste bajo entre 5 y 8 mm, crítico por debajo de 5 mm, y retiro en 3 mm. Cada cliente puede ajustar sus umbrales (columnas `umbral_*_mm` de `clientes`, editables desde la ficha del cliente). El estado se comunica siempre con texto y símbolo, nunca solo con color.
+Cada medición guarda tres lecturas en milímetros, una por huella de la banda: `mm1` interno, `mm2` centro y `mm3` externo; `promedio` es la media de las tres. Los umbrales por defecto son: nuevo ≥ 8 mm, poco desgaste 5–7.9 mm, mayor desgaste 3–4.9 mm, desgaste límite < 3 mm, y desconocido sin medición. Cada cliente puede ajustar sus umbrales (columnas `umbral_bajo_mm`, `umbral_critico_mm` y `umbral_retiro_mm` de `clientes`, editables desde Empresa > Umbrales). El estado se calcula hoy con el promedio de las tres huellas; la regla vigente de la especificación del 24/11/2026 usa la huella mínima, pendiente de implementar (ver [`docs/18`](docs/18-rotacion-vehiculos-pesados.md) apartado 0). El estado se comunica siempre con texto y símbolo, nunca solo con color.
 
 ## 2. Arquitectura
 
@@ -40,7 +40,7 @@ Calibre digital ──Bluetooth──► App de medición (DAC) ──HTTPS─�
 | Base de datos | PostgreSQL con RLS, RPC, vistas y auditoría | `supabase/migrations/` |
 | Panel (`/adminpanel`) | SPA en módulos ES nativos, sin bundler; usa `supabase-js` y consulta bajo demanda (sin Realtime) | `adminpanel/index.html`, `assets/js/` |
 | Sitio público (`/`) | Landing estática con formulario de contacto | `index.html`, `assets/js/landing.js` |
-| Edge Functions auxiliares | Alta de clientes, usuarios de sucursal y cuentas de API (solo administrador); formulario de contacto | `supabase/functions/` |
+| Edge Functions auxiliares | Alta de clientes, usuarios de sucursal y cuentas de API (solo administrador); formulario de contacto; asistente de reportes con IA (no modifica datos de la flota) | `supabase/functions/` |
 | Hosting | Vercel sirve el sitio estático con CSP y cabeceras de seguridad | `vercel.json` |
 
 Proyecto Supabase vigente: `kootszosdejmawanfxug`. El proyecto anterior (`dqgrlflrjcarxlfetvoj`) quedó fuera de uso tras el cutover y ya no figura en el código ni en la CSP; solo se menciona de forma histórica en la documentación.
@@ -53,35 +53,37 @@ El rol se guarda en `perfiles.rol` (`admin`, `cliente` o `api`); la autorizació
 
 | Rol | Alcance | Puede |
 |---|---|---|
-| Administrador (`admin`) | Todos los clientes | Todo el panel: clientes, ficha, dispositivos, balance, mediciones, vehículos, stock, sucursales y cuentas de API |
-| Cliente global (`cliente`, `sucursal_id` nulo) | Todo su cliente | Ver su flota completa, gestionar sucursales y mover vehículos, cambiar y rotar neumáticos, registrar odómetro, gestionar el stock de cubiertas |
-| Cliente de sucursal (`cliente`, `sucursal_id` = X) | Solo los vehículos, neumáticos, mediciones y dispositivos de la sucursal X | Ver su flota, cambiar y rotar neumáticos de sus vehículos, registrar odómetro. No ve stock, otras sucursales ni gestión de sucursales |
+| Administrador (`admin`, rotulado «Equipo Neumet») | Todos los clientes | Todo el panel: clientes, ficha, dispositivos, balance, mediciones, vehículos, stock, sucursales y cuentas de API |
+| Administrador de empresa (`cliente`, `sucursal_id` nulo) | Todo su cliente | Menú Empresa (usuarios, quitar y reponer acceso, umbrales, dispositivos en solo lectura), ver su flota completa, gestionar sucursales y mover vehículos, cambiar y rotar neumáticos, registrar odómetro, gestionar el stock de cubiertas |
+| Usuario de sucursal (`cliente`, `sucursal_id` = X) | Solo los vehículos, neumáticos, mediciones y dispositivos de la sucursal X | Ver su flota, cambiar y rotar neumáticos de sus vehículos, registrar odómetro. No ve stock, otras sucursales ni gestión de sucursales |
 | Cuenta de API (`api`) | Un cliente, solo a través de `api-proveedor` | Login, `obtener_montaje` y `guardar_montaje_mm`. Sin acceso a las tablas por PostgREST |
 
 Las operaciones de escritura del cliente (cambio de neumático, rotación, odómetro, sucursales) pasan por RPC acotadas; el cliente no escribe tablas directamente. Detalle del modelo de autorización en [`docs/08-esquema-datos.md`](docs/08-esquema-datos.md) (apéndices B a E).
 
 ## 4. Mapa de funcionalidades del panel
 
-Menú del cliente: Inicio, Vehículos, Alertas, Stock, Reportes y, con perfil global, Sucursales. El administrador añade Dispositivos y la sección Administración (Estado de la flota, Mediciones, Clientes, Balance). Flujos y destinos de cada click en [`docs/12-mapa-navegacion.md`](docs/12-mapa-navegacion.md).
+Menú del cliente: Inicio, Vehículos, Neumáticos (pestañas Stock y Recauchutado; el usuario de sucursal solo ve Stock), Alertas, Reportes y, con perfil global, Sucursales dentro de Empresa. El administrador añade Dispositivos y la sección Administración (Estado de la flota, Mediciones, Clientes, Balance). Flujos y destinos de cada click en [`docs/12-mapa-navegacion.md`](docs/12-mapa-navegacion.md).
 
 | Pantalla | Qué ofrece |
 |---|---|
 | Inicio | Buscador de «Matrícula, número de coche o quema» (atajo `/`), proporciones de la flota, «Requieren atención», «Próximos cambios» y «Últimas mediciones» (los 8 vehículos medidos más recientemente, con la diferencia de mm por neumático respecto de la visita anterior). El administrador ve además «Clientes con más urgencias» |
-| Vehículos | Lista ordenada por urgencia, filtro por matrícula o número de coche; alta, edición y baja solo para el administrador |
+| Vehículos | Lista ordenada por urgencia, filtro por matrícula o número de coche; alta («Agregar vehículo») solo para el administrador de empresa (no hay edición ni baja de vehículos para ningún rol); el equipo Neumet solo lo ve |
 | Detalle de vehículo | Diagrama de ruedas con el estado de cada posición, panel de la rueda con mediciones y gráfico de desgaste, odómetro y ciclo de vida. Desde la rueda: cambio de neumático, rotación y número de quema |
 | Cambio de neumático | Destino del neumático retirado (baja, recauchutado, reparación o almacén; «Almacenar» lo devuelve al stock en la sucursal indicada, conservando su quema), neumático nuevo desde una cubierta del stock, un lote anterior o ingresado a mano, número de quema, km que ya traía el neumático y odómetro opcional del vehículo |
 | Rotación | Intercambio de dos posiciones del mismo vehículo; el historial y las alertas siguen al neumático |
 | Número de quema | Identifica al neumático físico; único por cliente. El buscador lo resuelve y abre el vehículo donde está montado |
 | Km previos | Km que el neumático ya traía al montarlo; junto con los recorridos en el vehículo dan los km totales |
-| Sucursales (cliente global) | Crear, renombrar y eliminar sucursales vacías; agregar vehículos; mover un vehículo entre sucursales o a «Sin sucursal», con confirmación. Mover solo cambia `vehiculos.sucursal_id`: el historial queda intacto y el movimiento queda en la auditoría |
-| Stock | Cubiertas individuales del cliente (quema, marca, modelo, fecha de compra, precio opcional, condición Nuevo/Usado/Reparado/Recauchutado y sucursal), con filtros, búsqueda por quema y las acciones agregar, editar, mover y eliminar para el perfil global (y el administrador); los lotes anteriores con cantidad se conservan en solo lectura para el cliente. El buscador global encuentra una cubierta por quema. No visible para el perfil de sucursal |
-| Alertas | Lista de problemas activos, filtrable por severidad y tipo (`critico`, `bajo`, `cruza_critico_pronto`, `desgaste_irregular`, `sin_medir`) |
+| Sucursales (administrador de empresa) | Crear, renombrar y eliminar sucursales vacías; mover un vehículo entre sucursales o a «Sin sucursal» (la elección se aplica de inmediato, sin confirmación, con un aviso del resultado). Mover solo cambia `vehiculos.sucursal_id`: el historial queda intacto y el movimiento queda en la auditoría |
+| Neumáticos › Stock (pestaña de «Neumáticos») | Cubiertas individuales del cliente (quema, marca, modelo, fecha de compra, precio opcional, condición Nuevo/Usado/Reparado/Recauchutado y sucursal), con filtros, búsqueda por quema y las acciones agregar, editar, mover y eliminar para el administrador de empresa (el equipo Neumet lo ve en solo lectura); los lotes anteriores con cantidad se conservan en solo lectura para el cliente. El buscador global encuentra una cubierta por quema. No visible para el perfil de sucursal |
+| Alertas | Una sola alerta «Desgaste límite» con estado (abierta, reconocida, silenciada) y filtro por estado. Acciones: ver el vehículo en la rueda, reconocer, silenciar 7 días y resolver con nota. Los umbrales (retiro e histéresis incluidos) se editan solo en Empresa > Umbrales, por el administrador de empresa; la ficha de cliente los muestra en solo lectura |
+| Mediciones a revisar | Lista (Inicio › Mediciones a revisar) de mediciones que la base marcó como sospechosas. Una persona las invalida con motivo o las marca como válidas; las invalidadas no cuentan en estados, tasas ni alertas, pero se conservan |
+| Neumáticos › Recauchutado (pestaña de «Neumáticos»; solo administrador de empresa, y el equipo Neumet en solo lectura) | Procesos de recauchutado por carcasa con las acciones de cada estado y «Enviar a recauchutar» (solo cubiertas del stock). Stock marca «En recauchutado»; Reportes suma los grupos «Vida» y «Banda» al costo por km |
 | Reportes | Informes exportables en CSV o versión imprimible |
 | Dispositivos (solo administrador) | Alta, edición y asignación de medidores a clientes; estado de actividad y dispositivos con mediciones aún sin cliente asignado |
-| Clientes y ficha de cliente (administrador) | Alta con invitación o contraseña, baja lógica, umbrales de desgaste, sucursales y usuarios, cuenta de API |
+| Clientes y ficha de cliente (administrador) | Alta con invitación o contraseña, baja lógica, umbrales de desgaste, sucursales y usuarios (todo en solo lectura, salvo asignar dispositivos a sucursal), cuenta de API |
 | Estado de la flota, Mediciones y Balance (administrador) | Vista de flota entre clientes, historial por vehículo o dispositivo, ingresos, gastos y valor del inventario |
 
-Con perfil global y sucursales, un selector «Sucursal» en la barra superior filtra las pantallas. Con perfil de sucursal el selector no aparece porque la base ya limita los datos.
+Con perfil global y sucursales, un selector «Sucursal» en la barra superior filtra Inicio, Vehículos, Alertas y Reportes (y, para el equipo Neumet, Flota, Mediciones y Dispositivos); Stock lo toma como valor inicial de su filtro propio y en el resto de las pantallas, incluida la búsqueda de la barra, la selección no se aplica. Con perfil de sucursal el selector no aparece porque la base ya limita los datos.
 
 ## 5. Modelo de datos y aislamiento por cliente
 
@@ -132,7 +134,7 @@ Otras pruebas, con sus propios lanzadores:
 
 | Prueba | Comando | Cubre |
 |---|---|---|
-| Smoke | `tests/smoke/run.sh admin\|cliente\|secuser\|detalle\|flota` | Recorrido de vistas y modales con un Supabase simulado; cualquier `console.error` o «Acción desconocida» falla ([`README`](tests/smoke/README.md)) |
+| Smoke | `scripts/smoke-modos.sh` (37 modos; el CI los corre todos) o `tests/smoke/run.sh <modo>` | Recorrido de vistas y modales con un Supabase simulado; cualquier `console.error` o «Acción desconocida» falla ([`README`](tests/smoke/README.md)) |
 | Visual | `tests/visual/run.sh` | Capturas de escritorio y móvil para revisión a ojo ([`README`](tests/visual/README.md)) |
 | SQL | `tests/sql/run.sh` | Todas las migraciones (aplicadas dos veces) y pruebas por rol en un Postgres desechable |
 | Rendimiento (fuera del CI) | `tests/perf/gen.sql` y `tests/perf/bench.sh` | Datos sintéticos y tiempos de `v_estado_neumaticos`; exige `PERF_PG_URL` apuntando a un Postgres local desechable, nunca a producción |
@@ -146,8 +148,8 @@ La integración continua (`.github/workflows/ci.yml`) ejecuta: `secrets` (gitlea
 
 **Supabase.**
 
-- Migraciones: `supabase/migrations/`, idempotentes; se revisan en el PR, se aplican antes de fusionar el front que las usa (por MCP `apply_migration` o `supabase db push`) y se verifican con `get_advisors` y `supabase/audit/rls_audit.sql`.
-- Edge Functions: `api-proveedor`, `crear-cliente`, `crear-cuenta-api`, `crear-usuario-seccional` y `contacto`; todas con `verify_jwt = false` en `supabase/config.toml` (cada handler valida el JWT y el rol por su cuenta).
+- Migraciones: `supabase/migrations/`, idempotentes; se revisan en el PR, se aplican antes de fusionar el front que las usa, con `supabase db push --remote` (no con el MCP `apply_migration`: registra la versión por fecha y desalinea el historial) y se verifican con `get_advisors` y `supabase/audit/rls_audit.sql`.
+- Edge Functions: `api-proveedor`, `asistente-reportes`, `crear-cliente`, `crear-cuenta-api`, `crear-usuario-seccional` y `contacto`; todas con `verify_jwt = false` en `supabase/config.toml` (cada handler valida el JWT y el rol por su cuenta).
 - Secretos necesarios (nombres, sin valores):
 
 | Función | Secretos |
@@ -188,11 +190,12 @@ vercel.json, .gitleaks.toml        Despliegue y escaneo de secretos
 
 ## 11. Pendientes y decisiones
 
-- **Alertas personalizables**: hoy `v_alertas` genera cinco tipos sin estado. La propuesta es una sola alerta de «Neumático en estado crítico», con estados, histéresis y umbral por cliente, eje y posición. Diseño en [`docs/15-rotacion-alertas-rendimiento.md`](docs/15-rotacion-alertas-rendimiento.md) (sección B); implementación pendiente.
-- **Rotación**: la acción manual existe; la recomendación automática de qué rotar está diseñada (sección A del mismo documento) y pendiente.
+- **Cinco categorías de desgaste (F8, migración `20261123000000`)**: nuevo, poco desgaste, mayor desgaste, desgaste límite y desconocido. La única alerta es «Desgaste límite» (`promedio < umbral_retiro_mm`, 3 mm por defecto) con histéresis; los demás indicadores no tienen estado. Pendiente: pasar el cálculo a huella mínima (RN-01). [`docs/08`](docs/08-esquema-datos.md) apéndice T.
+- **Eliminar vehículo (migración `20261124000000`)**: baja lógica por el administrador de empresa; los neumáticos van al stock o a baja. [`docs/08`](docs/08-esquema-datos.md) apéndice U.
+- **Rotación**: la acción manual existe. Las reglas de negocio de rotación y alertas (especificación del 24/11/2026) están pendientes de implementar; el resumen de P0 y P1 está en [`docs/18`](docs/18-rotacion-vehiculos-pesados.md) apartado 0. La propuesta de `docs/18` es histórica donde la especificación la supera: no hay restricción de posición para direccionales, el aviso de dirección es a 8 mm y el límite a 6 mm, y el rendimiento se mide por kilómetros con odómetro.
 - **Rendimiento y tasa de desgaste (hecho en parte)**: la tasa robusta (al menos 3 mediciones y 14 días, ventana reiniciada por evento) y `v_estado_neumaticos` por neumático ya están aplicadas (migración `20261111000000`); la referencia de flota exige `MIN_MUESTRAS` = 5 neumáticos por posición. Siguen pendientes la referencia calculada en el servidor y la tabla de estado por neumático (sección C del mismo documento), según el tamaño de la flota.
-- **Estado de las migraciones**: 15 archivos en `supabase/migrations/`, aplicados en el proyecto vigente hasta `20261113000000_stock_cubiertas`.
-- **Decisiones abiertas** con el dueño del producto: un cliente con más de un usuario global, retención de `mediciones`, plan de Vercel y Supabase, región y política de datos. Lista en [`docs/05-roadmap.md`](docs/05-roadmap.md).
+- **Estado de las migraciones**: todos los archivos de `supabase/migrations/` están aplicados en el proyecto vigente. Comprobarlo con `supabase migration list --remote` en lugar de confiar en un número escrito aquí.
+- **Decisiones abiertas** con el dueño del producto: retención de `mediciones`, plan de Vercel y Supabase, región y política de datos. Lista en [`docs/05-roadmap.md`](docs/05-roadmap.md).
 - **Estado operativo**: prueba de punta a punta con sesión y datos reales, y sugerencias del revisor sin resolver, en [`docs/10-tablero.md`](docs/10-tablero.md).
 
 ## 12. Índice de documentación

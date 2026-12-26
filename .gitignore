@@ -19,6 +19,8 @@ Thumbs.db
 # Build output
 dist/
 build/
+# tests/build/ contiene pruebas versionadas, no salida de build
+!tests/build/
 servidor.ps1
 .vercel
 
@@ -33,3 +35,7 @@ referencias/
 
 # Estado local del CLI de Supabase
 supabase/.temp/
+
+# Salidas de Vite y Vitest
+.vite/
+coverage/

@@ -169,7 +169,7 @@ select test.denied('proveedor obligatorio', format('select public.recauchutado_e
 select test.denied('fecha futura', format('select public.recauchutado_enviar(%s, ''Prov'', current_date + 30)', test.id91('R91-1')), '23514');
 select test.denied('cubierta montada: retirarla antes', format('select public.recauchutado_enviar(%s, ''Prov'')', test.id91('R91-5')), '55000');
 select test.denied('cubierta dada de baja', format('select public.recauchutado_enviar(%s, ''Prov'')', test.id91('R91-6')), '55000');
-select test.denied('vida máxima (3 recauchutados)', format('select public.recauchutado_enviar(%s, ''Prov'')', test.id91('R91-3')), '23514');
+select test.eq('vida 3 se envía: la vida no tiene tope (ola 5)', (select public.recauchutado_enviar(test.id91('R91-3'), 'Prov') ->> 'estado'), 'enviado');
 select test.denied('cubierta inexistente: 42501 para un no-admin', 'select public.recauchutado_enviar(999999, ''Prov'')');
 select test.eq('enviar: devuelve el proceso', (select public.recauchutado_enviar(test.id91('R91-1'), 'Recauchutadora Sur', null, 'Lote 7') ->> 'estado'), 'enviado');
 reset role;
@@ -288,7 +288,7 @@ select public.recauchutado_enviar(test.id91('R91-7'), 'Prov B');
 select public.recauchutado_dictaminar(test.pid91('R91-7'), true);
 select public.recauchutado_aceptar(test.pid91('R91-7'), 15, 'Bandag', 'BDR', 300);
 select public.costo_registrar(test.id91('R91-7'), 'otro', 20);
-select public.costo_registrar(test.id91('R91-7'), 'otro', 5, null, null, 'USD');
+select public.costo_registrar(test.id91('R91-7'), 'otro', 5, null, null, 'UYU');
 select public.costo_registrar(test.id91('R91-7'), 'compra', 450);
 reset role;
 select test.eq('R7: cada costo en su vida (la compra manual, en la vida base)',
@@ -336,13 +336,17 @@ reset role;
 select test.eq('R4: la cubierta aparcada deja el vehículo', test.n91('R91-4'), 'almacenado|0|NULL|NULL');
 select test.eq('R4: sin posición', (select posicion is null and not auxilio from public.neumaticos where idneumatico = 'R91-4'), true);
 
--- Admin: envía una cubierta de cualquier cliente; inexistente da P0002
+-- Admin (C2): el equipo Neumet ya no opera; 42501 uniforme, también ante ids inexistentes
 select test.become('authenticated', test.u_admin());
-select test.eq('admin envía', (select public.recauchutado_enviar(test.id91('R91-X'), 'Prov X') ->> 'estado'), 'enviado');
-select test.denied('admin: cubierta inexistente P0002', 'select public.recauchutado_enviar(999999, ''Prov'')', 'P0002');
-select test.denied('admin: proceso inexistente P0002', 'select public.recauchutado_dictaminar(999999, true)', 'P0002');
-select test.eq('admin dictamina y acepta', (select public.recauchutado_dictaminar(test.pid91('R91-X'), true) ->> 'estado'), 'apto');
-select test.eq('admin acepta con costo en USD', (select public.recauchutado_aceptar(test.pid91('R91-X'), 14.5, 'Otra', 'O1', 120, 'USD') ->> 'vida'), '1');
+select test.denied('admin no envía (C2)', format('select public.recauchutado_enviar(%s, ''Prov X'')', test.id91('R91-X')), '42501');
+select test.denied('admin: cubierta inexistente, 42501 uniforme', 'select public.recauchutado_enviar(999999, ''Prov'')', '42501');
+select test.denied('admin: proceso inexistente, 42501 uniforme', 'select public.recauchutado_dictaminar(999999, true)', '42501');
+reset role;
+-- Cada empresa opera lo suyo (cliente 2)
+select test.become('authenticated', test.u_cli_b());
+select test.eq('global B envía', (select public.recauchutado_enviar(test.id91('R91-X'), 'Prov X') ->> 'estado'), 'enviado');
+select test.eq('global B dictamina', (select public.recauchutado_dictaminar(test.pid91('R91-X'), true) ->> 'estado'), 'apto');
+select test.eq('global B acepta con costo en USD', (select public.recauchutado_aceptar(test.pid91('R91-X'), 14.5, 'Otra', 'O1', 120, 'USD') ->> 'vida'), '1');
 reset role;
 select test.eq('R-X: costo en USD en la vida 1', (select monto || '|' || moneda || '|' || vida from public.costos_neumatico where neumatico_id = test.id91('R91-X')), '120.00|USD|1');
 

@@ -4,7 +4,7 @@
 --      sin idneumatico, jamás rechaza la inserción, camino de la API) y audit_log;
 --   C. una medición invalidada no cuenta en v_mediciones_neumatico / v_ultima_medicion / v_estado_neumaticos /
 --      v_alertas / ultimas_mediciones / api_obtener_montaje (tres atribuciones), se conserva intacta y revalidar la
---      devuelve; las sospechosas siguen contando; sin mediciones válidas el estado es «sin datos», nunca crítico;
+--      devuelve; las sospechosas siguen contando; sin mediciones válidas el estado es «desconocido», nunca desgaste límite;
 --   D. matriz de roles de medicion_invalidar / medicion_revalidar (admin, global, sucursal propia y ajena, otro
 --      cliente, api, sin perfil, anon), motivo obligatorio, idempotencia y registro en audit_log;
 --   E. valor original y unidad.
@@ -153,7 +153,8 @@ select pg_temp.med(881, 1, 8, 'T-881-8', 24 * 5, 6, 6, 6) as b2n \gset
 select test.eq('B2: aumento de 1,0 exacto es válido', pg_temp.cal(:b2n), 'valida');
 -- la comparación es con la previa VÁLIDA: si la anterior estaba invalidada se compara con la anterior a esa
 select pg_temp.med(881, 1, 9, 'T-881-9', 24 * 12, 8, 8, 8) as b2o \gset
-select pg_temp.med(881, 1, 9, 'T-881-9', 24 * 8, 3, 3, 3) as b2p \gset
+-- 4 y no 3: con 3, la caída de 5 mm desde 8 ya la marcaría sospechosa por la regla de caída y el conteo de auditoría de B7 no cuadraría.
+select pg_temp.med(881, 1, 9, 'T-881-9', 24 * 8, 4, 4, 4) as b2p \gset
 update public.mediciones set calidad = 'invalidada', calidad_motivo = 'prueba' where id = :b2p;
 select pg_temp.med(881, 1, 9, 'T-881-9', 24 * 4, 8.5, 8.5, 8.5) as b2q \gset
 select test.eq('B2: se compara con la previa válida (la invalidada se ignora)', pg_temp.cal(:b2q), 'valida');
@@ -189,12 +190,15 @@ select pg_temp.med(884, 1, 5, 'T-884-5', 1, 35, 35, 35) as b4a \gset
 select test.eq('B4: 35 mm: rango físico', pg_temp.cal(:b4a) || '/' || pg_temp.mot(:b4a), 'sospechosa/Valor fuera del rango físico (0 a 30 mm)');
 select pg_temp.med(884, 1, 2, 'T-884-2', 90, 30, 30, 30) as b4b \gset
 select test.eq('B4: 30 mm exactos es válido', pg_temp.cal(:b4b), 'valida');
+-- La caída brusca (ola 4) tiene su prueba en t_108. Aquí se sube su umbral al máximo (30 mm) para que la lectura de
+-- 14/3/14, que baja 27 mm del mínimo anterior, solo levante la regla de huellas.
+update public.clientes set caida_brusca_mm = 30 where id = 1;
 select pg_temp.med(884, 1, 2, 'T-884-2', 89, 14, 3, 14) as b4c \gset
 select test.eq('B4: diferencia de 11 mm entre huellas es sospechosa', pg_temp.mot(:b4c), 'Diferencia entre huellas de 11 mm (máx. 10 mm)');
 update public.clientes set huella_absurda_mm = 12 where id = 1;
 select pg_temp.med(884, 1, 2, 'T-884-2', 88, 14, 3, 14) as b4d \gset
 select test.eq('B4: el umbral por cliente es configurable (12 mm: 11 mm es válida)', pg_temp.cal(:b4d), 'valida');
-update public.clientes set huella_absurda_mm = 10 where id = 1;
+update public.clientes set huella_absurda_mm = 10, caida_brusca_mm = 5 where id = 1;
 select test.denied('B4: el umbral del cliente debe ser positivo', $$update public.clientes set huella_absurda_mm = 0 where id = 1$$, '23514');
 
 -- B5. Odómetro decreciente respecto al vehículo
@@ -255,24 +259,24 @@ select test.eq('B9: la medición de la API quedó sospechosa por rango',
 -- ---------------------------------------------------------------------------------------------
 -- C. Las invalidadas no cuentan; las sospechosas sí
 -- ---------------------------------------------------------------------------------------------
--- C1. Atribución por idneumatico (884 pos 1): 12, 11, 10, 9 semanales y una lectura errónea de 3,0 el último día
+-- C1. Atribución por idneumatico (884 pos 1): 12, 11, 10, 9 semanales y una lectura errónea de 2,9 el último día
 select pg_temp.med(884, 1, 1, 'T-884-1', 24 * 28, 12, 12, 12) as c1a \gset
 select pg_temp.med(884, 1, 1, 'T-884-1', 24 * 21, 11, 11, 11) as c1b \gset
 select pg_temp.med(884, 1, 1, 'T-884-1', 24 * 14, 10, 10, 10) as c1c \gset
 select pg_temp.med(884, 1, 1, 'T-884-1', 24 * 7,  9, 9, 9) as c1d \gset
-select pg_temp.med(884, 1, 1, 'T-884-1', 24 * 1,  3, 3, 3) as c1e \gset
-select test.eq('C1: antes de invalidar, la lectura errónea manda: crítico',
-  (select estado from public.v_estado_neumaticos where vehiculo_id = 884 and posicion = 1), 'critico');
-select test.eq('C1: ...y hay alerta crítica',
-  (select count(*) from public.v_alertas where vehiculo_id = 884 and posicion = 1 and tipo = 'critico'), 1::bigint);
+select pg_temp.med(884, 1, 1, 'T-884-1', 24 * 1,  2.9, 2.9, 2.9) as c1e \gset
+select test.eq('C1: antes de invalidar, la lectura errónea manda: desgaste límite',
+  (select estado from public.v_estado_neumaticos where vehiculo_id = 884 and posicion = 1), 'desgaste_limite');
+select test.eq('C1: ...y hay alerta de desgaste límite',
+  (select count(*) from public.v_alertas where vehiculo_id = 884 and posicion = 1 and tipo = 'limite'), 1::bigint);
 select test.eq('C1: una sospechosa sigue contando (la lectura de 35 mm de la API está en la vista)',
   (select count(*) from public.v_mediciones_neumatico where medicion_id = (select id from public.mediciones where mm1 = 35 and vehiculo_id = 881)), 1::bigint);
 
 select pg_temp.med(887, 1, 1, 'T-887-1', 24 * 14, 10, 10, 10) as c1f \gset
 select pg_temp.med(887, 1, 1, 'T-887-1', 24 * 7, 9, 9, 9) as c1g \gset
-select pg_temp.med(887, 1, 1, 'T-887-1', 24 * 1, 3, 3, 3) as c1h \gset
-select test.eq('C1: ultimas_mediciones antes de invalidar muestra la errónea (3 mm) y la previa (9 mm)',
-  (select mm_ahora || '|' || mm_antes from public.ultimas_mediciones(50, null) where vehiculo_id = 887 and posicion = 1), '3.00|9.00');
+select pg_temp.med(887, 1, 1, 'T-887-1', 24 * 1, 2.9, 2.9, 2.9) as c1h \gset
+select test.eq('C1: ultimas_mediciones antes de invalidar muestra la errónea (2,9 mm) y la previa (9 mm)',
+  (select mm_ahora || '|' || mm_antes from public.ultimas_mediciones(50, null) where vehiculo_id = 887 and posicion = 1), '2.90|9.00');
 select test.become('authenticated', test.u_cli_a());
 select public.medicion_invalidar(:c1e, 'Lectura errónea del medidor') as inv1 \gset
 select public.medicion_invalidar(:c1h, 'Lectura errónea del medidor') as inv2 \gset
@@ -282,18 +286,18 @@ select test.eq('C1: ya no figura en v_mediciones_neumatico',
   (select count(*) from public.v_mediciones_neumatico where medicion_id = :c1e), 0::bigint);
 select test.eq('C1: v_ultima_medicion toma la anterior (9 mm)',
   (select promedio from public.v_ultima_medicion where vehiculo_id = 884 and posicion = 1), 9.00::numeric);
-select test.eq('C1: estado ok (9 mm) y última medición de hace 7 días',
-  (select estado || '|' || promedio || '|' || dias_desde_medicion from public.v_estado_neumaticos where vehiculo_id = 884 and posicion = 1), 'ok|9.00|7');
+select test.eq('C1: estado nuevo (9 mm) y última medición de hace 7 días',
+  (select estado || '|' || promedio || '|' || dias_desde_medicion from public.v_estado_neumaticos where vehiculo_id = 884 and posicion = 1), 'nuevo|9.00|7');
 select test.eq('C1: la tasa se calcula sin la lectura invalidada (1,000 mm/semana)',
   (select tasa_mm_semana from public.v_estado_neumaticos where vehiculo_id = 884 and posicion = 1), 1.000::numeric);
 select test.eq('C1: 4 mediciones en la ventana (no 5)',
   (select n_mediciones_90d from public.v_estado_neumaticos where vehiculo_id = 884 and posicion = 1), 4::bigint);
-select test.eq('C1: sin alerta crítica (la invalidación la resolvió como recuperada); queda el indicador de cruce próximo (4 semanas al crítico)',
+select test.eq('C1: sin alerta de desgaste límite (la invalidación la resolvió como recuperada); queda el indicador de cruce próximo (4 semanas al crítico)',
   (select count(*) from public.v_alertas where vehiculo_id = 884 and posicion = 1)
   || '|' || (select resuelta_motivo from public.alertas where vehiculo_id = 884 and posicion = 1)
   || '|' || (select semanas_hasta_critico from public.v_estado_neumaticos where vehiculo_id = 884 and posicion = 1), '0|recuperada|4.00');
 select test.eq('C1: la fila se conserva con sus mm y la marca',
-  (select mm1 || '|' || calidad || '|' || calidad_motivo from public.mediciones where id = :c1e), '3.00|invalidada|Lectura errónea del medidor');
+  (select mm1 || '|' || calidad || '|' || calidad_motivo from public.mediciones where id = :c1e), '2.90|invalidada|Lectura errónea del medidor');
 select test.eq('C1: calidad_por es el usuario',
   (select calidad_por from public.mediciones where id = :c1e), test.u_cli_a()::text);
 select test.eq('C1: ultimas_mediciones usa la última válida (9 mm) y la previa a esa visita (10 mm)',
@@ -306,31 +310,31 @@ select test.become('authenticated', test.u_cli_a());
 select public.medicion_revalidar(:c1e) as rev1 \gset
 reset role;
 select test.eq('C1: revalidar responde cambiado', (:'rev1'::jsonb ->> 'cambiado'), 'true');
-select test.eq('C1: tras revalidar vuelve a contar (crítico)',
-  (select estado from public.v_estado_neumaticos where vehiculo_id = 884 and posicion = 1), 'critico');
-select test.eq('C1: tras revalidar vuelve la alerta crítica (misma fila reabierta)',
-  (select count(*) || '|' || max(veces_reabierta) from public.v_alertas where vehiculo_id = 884 and posicion = 1 and tipo = 'critico'), '1|1');
+select test.eq('C1: tras revalidar vuelve a contar (desgaste límite)',
+  (select estado from public.v_estado_neumaticos where vehiculo_id = 884 and posicion = 1), 'desgaste_limite');
+select test.eq('C1: tras revalidar vuelve la alerta de desgaste límite (misma fila reabierta)',
+  (select count(*) || '|' || max(veces_reabierta) from public.v_alertas where vehiculo_id = 884 and posicion = 1 and tipo = 'limite'), '1|1');
 select test.eq('C1: revalidada: válida, sin motivo, con autor',
   (select calidad || '|' || coalesce(calidad_motivo, 'NULL') || '|' || (calidad_por = test.u_cli_a()::text)::text from public.mediciones where id = :c1e), 'valida|NULL|true');
 
 -- una sospechosa NO se excluye: sigue contando hasta que alguien decida
 update public.mediciones set calidad = 'sospechosa', calidad_motivo = 'prueba' where id = :c1e;
-select test.eq('C1: sospechosa sigue contando (crítico)',
-  (select estado from public.v_estado_neumaticos where vehiculo_id = 884 and posicion = 1), 'critico');
+select test.eq('C1: sospechosa sigue contando (desgaste límite)',
+  (select estado from public.v_estado_neumaticos where vehiculo_id = 884 and posicion = 1), 'desgaste_limite');
 update public.mediciones set calidad = 'invalidada' where id = :c1e;
 
--- C2. Todas las mediciones del neumático invalidadas: «sin datos», no crítico y sin heredar las de la posición
+-- C2. Todas las mediciones del neumático invalidadas: «desconocido», no desgaste límite y sin heredar las de la posición
 select pg_temp.med(884, 1, 2, 'T-884-2', 24 * 3, 9, 9, 9) as c2a \gset
 select pg_temp.med(884, 1, 2, null, 24 * 4, 2, 2, 2) as c2b \gset
 -- (T-884-2 tiene además lecturas de B3/B4 de hace ~90 días: se invalidan todas)
 update public.mediciones set calidad = 'invalidada', calidad_motivo = 'prueba' where idneumatico = 'T-884-2';
-select test.eq('C2: sin mediciones válidas: estado sin_datos (no crítico)',
-  (select estado from public.v_estado_neumaticos where vehiculo_id = 884 and posicion = 2), 'sin_datos');
+select test.eq('C2: sin mediciones válidas: estado desconocido (no desgaste límite)',
+  (select estado from public.v_estado_neumaticos where vehiculo_id = 884 and posicion = 2), 'desconocido');
 select test.eq('C2: promedio NULL (no 0) y sin tasa',
   (select coalesce(promedio::text, 'NULL') || '|' || coalesce(tasa_mm_semana::text, 'NULL') from public.v_estado_neumaticos where vehiculo_id = 884 and posicion = 2), 'NULL|NULL');
 select test.eq('C2: no hereda la medición sin idneumatico de la posición',
   (select count(*) from public.v_mediciones_neumatico where vehiculo_id = 884 and posicion_actual = 2), 0::bigint);
-select test.eq('C2: sin alerta crítica por falta de dato',
+select test.eq('C2: sin alerta de desgaste límite por falta de dato',
   (select count(*) from public.v_alertas where vehiculo_id = 884 and posicion = 2), 0::bigint);
 select test.eq('C2: la falta de dato se informa como «sin medir»',
   (select count(*) from public.v_estado_neumaticos where vehiculo_id = 884 and posicion = 2 and sin_medir), 1::bigint);
@@ -338,11 +342,11 @@ select test.eq('C2: la falta de dato se informa como «sin medir»',
 -- C3. Atribución por posición (neumático sin lecturas etiquetadas, regla 2): 885 pos 1
 select pg_temp.med(885, 1, 1, null, 24 * 20, 10, 10, 10) as c3a \gset
 select pg_temp.med(885, 1, 1, null, 24 * 10, 9, 9, 9) as c3b \gset
-select pg_temp.med(885, 1, 1, null, 24 * 1, 2, 2, 2) as c3c \gset
-select test.eq('C3: regla 2, antes: crítico', (select estado from public.v_estado_neumaticos where vehiculo_id = 885 and posicion = 1), 'critico');
+select pg_temp.med(885, 1, 1, null, 24 * 1, 1.9, 1.9, 1.9) as c3c \gset
+select test.eq('C3: regla 2, antes: desgaste límite', (select estado from public.v_estado_neumaticos where vehiculo_id = 885 and posicion = 1), 'desgaste_limite');
 update public.mediciones set calidad = 'invalidada', calidad_motivo = 'prueba' where id = :c3c;
-select test.eq('C3: regla 2, invalidada: 9 mm, ok',
-  (select estado || '|' || promedio from public.v_estado_neumaticos where vehiculo_id = 885 and posicion = 1), 'ok|9.00');
+select test.eq('C3: regla 2, invalidada: 9 mm, nuevo',
+  (select estado || '|' || promedio from public.v_estado_neumaticos where vehiculo_id = 885 and posicion = 1), 'nuevo|9.00');
 select test.eq('C3: regla 2, la vista de mediciones no la lista',
   (select count(*) from public.v_mediciones_neumatico where medicion_id = :c3c), 0::bigint);
 select test.eq('C3: regla 2, v_ultima_medicion',
@@ -350,20 +354,23 @@ select test.eq('C3: regla 2, v_ultima_medicion',
 
 -- C4. Posición medida sin fila en neumaticos (regla 3): 886 pos 3
 select pg_temp.med(886, 1, 3, null, 24 * 10, 10, 10, 10) as c4a \gset
-select pg_temp.med(886, 1, 3, null, 24 * 1, 2, 2, 2) as c4b \gset
-select test.eq('C4: regla 3, antes: crítico', (select estado from public.v_estado_neumaticos where vehiculo_id = 886 and posicion = 3), 'critico');
+select pg_temp.med(886, 1, 3, null, 24 * 1, 1.9, 1.9, 1.9) as c4b \gset
+select test.eq('C4: regla 3, antes: desgaste límite', (select estado from public.v_estado_neumaticos where vehiculo_id = 886 and posicion = 3), 'desgaste_limite');
 update public.mediciones set calidad = 'invalidada', calidad_motivo = 'prueba' where id = :c4b;
-select test.eq('C4: regla 3, invalidada: 10 mm, ok',
-  (select estado || '|' || promedio from public.v_estado_neumaticos where vehiculo_id = 886 and posicion = 3), 'ok|10.00');
+select test.eq('C4: regla 3, invalidada: 10 mm, nuevo',
+  (select estado || '|' || promedio from public.v_estado_neumaticos where vehiculo_id = 886 and posicion = 3), 'nuevo|10.00');
 select test.eq('C4: regla 3, la vista de mediciones no la lista',
   (select count(*) from public.v_mediciones_neumatico where medicion_id = :c4b), 0::bigint);
 update public.mediciones set calidad = 'invalidada', calidad_motivo = 'prueba' where id = :c4a;
-select test.eq('C4: regla 3, todas invalidadas: la posición desaparece (no hay dato, tampoco crítico)',
+select test.eq('C4: regla 3, todas invalidadas: la posición desaparece (no hay dato, tampoco desgaste límite)',
   (select count(*) from public.v_estado_neumaticos where vehiculo_id = 886 and posicion = 3), 0::bigint);
 
 -- C5. Las vistas conservan columnas y tipos (los tests existentes lo cubren; aquí, la lista)
-select test.eq('C5: v_estado_neumaticos conserva sus 30 columnas',
-  (select count(*) from information_schema.columns where table_schema = 'public' and table_name = 'v_estado_neumaticos'), 30::bigint);
+-- La ola 2 (20261126030000) añade seis columnas al final de v_estado_neumaticos: distribucion, servicio, rol_eje,
+-- direccion_aviso_mm, direccion_limite_mm, estado_direccion. Nombres y tipos exactos: t_55.
+-- La ola 3 (20261126040000) añade asimetria_lateral_mm y desgaste_lateral al final.
+select test.eq('C5: v_estado_neumaticos tiene 39 columnas: 31 previas (con minimo, 20261126000000), 6 de la ola 2 y 2 de la ola 3',
+  (select count(*) from information_schema.columns where table_schema = 'public' and table_name = 'v_estado_neumaticos'), 39::bigint);
 select test.eq('C5: v_mediciones_neumatico conserva sus 16 columnas',
   (select count(*) from information_schema.columns where table_schema = 'public' and table_name = 'v_mediciones_neumatico'), 16::bigint);
 
@@ -416,7 +423,7 @@ select test.eq('D: los rechazos no cambiaron nada',
 select test.eq('D: ni dejaron auditoría',
   (select count(*) from public.audit_log where entidad = 'mediciones' and accion in ('INVALIDAR_MEDICION', 'REVALIDAR_MEDICION')), :aud_d0::bigint);
 select test.become('authenticated', test.u_admin());
-select test.denied('D: admin, medición inexistente', $$select public.medicion_invalidar(99999999::bigint, 'motivo valido')$$, 'P0002');
+select test.denied('D: admin, medición inexistente (C2: 42501 uniforme)', $$select public.medicion_invalidar(99999999::bigint, 'motivo valido')$$, '42501');
 reset role;
 select test.become('authenticated', test.u_cli_a());
 select test.eq('D: global A no ve la medición de B (RLS)', (select count(*) from public.mediciones where id = :dm_b), 0::bigint);
@@ -463,16 +470,23 @@ select test.eq('D: revalidar una ya válida es idempotente', (:'d3d'::jsonb ->> 
 select test.eq('D: auditoría de revalidación: rol cliente, antes invalidada y después válida',
   (select actor_rol || '|' || (antes ->> 'calidad') || '|' || (despues ->> 'calidad') from public.audit_log
     where accion = 'REVALIDAR_MEDICION' and entidad_id = :dm_s::text order by id desc limit 1), 'cliente|invalidada|valida');
--- Admin: cualquier cliente; revalidar una sospechosa del sistema
+-- Admin (C2): el equipo Neumet ya no invalida ni revalida; cada empresa lo hace con su perfil
 select test.become('authenticated', test.u_admin());
-select public.medicion_invalidar(:dm_b, 'Admin invalida de otro cliente') as d4 \gset
-select public.medicion_invalidar(:dm_dev, 'Admin invalida device-first') as d4b \gset
+select test.denied('D: admin no invalida (C2)', format('select public.medicion_invalidar(%s::bigint, ''motivo valido'')', :dm_b), '42501');
+select test.denied('D: admin no invalida device-first (C2)', format('select public.medicion_invalidar(%s::bigint, ''motivo valido'')', :dm_dev), '42501');
+select test.denied('D: admin no revalida (C2)', format('select public.medicion_revalidar(%s::bigint)', :b2b), '42501');
+reset role;
+select test.become('authenticated', test.u_cli_b());
+select public.medicion_invalidar(:dm_b, 'Global B invalida lo suyo') as d4 \gset
+reset role;
+select test.become('authenticated', test.u_cli_a());
 select public.medicion_revalidar(:b2b) as d5 \gset
 reset role;
-select test.eq('D: admin invalida de cualquier cliente y device-first', pg_temp.cal(:dm_b) || '/' || pg_temp.cal(:dm_dev), 'invalidada/invalidada');
-select test.eq('D: admin revalida una sospechosa del sistema', pg_temp.cal(:b2b), 'valida');
-select test.eq('D: auditoría del admin: rol admin',
-  (select actor_rol from public.audit_log where accion = 'REVALIDAR_MEDICION' and entidad_id = :b2b::text), 'admin');
+select test.eq('D: global B invalida su medición', pg_temp.cal(:dm_b), 'invalidada');
+select test.eq('D: la medición device-first sin cliente nadie la invalida ya', pg_temp.cal(:dm_dev), 'valida');
+select test.eq('D: global A revalida una sospechosa del sistema', pg_temp.cal(:b2b), 'valida');
+select test.eq('D: auditoría de la revalidación: rol cliente',
+  (select actor_rol from public.audit_log where accion = 'REVALIDAR_MEDICION' and entidad_id = :b2b::text), 'cliente');
 select test.eq('D: la revalidación conserva el hallazgo original en auditoría',
   (select antes ->> 'motivo' from public.audit_log where accion = 'REVALIDAR_MEDICION' and entidad_id = :b2b::text), 'Aumento sin recauchutado');
 -- La cuenta del perfil del cliente eliminado no puede actuar

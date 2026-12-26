@@ -18,7 +18,9 @@ test('fmtNum/fmtMm/fmtPesos: sin dato -> guion largo', () => {
 });
 
 test('fmtMm y fmtPesos', () => {
-  assert.equal(fmtMm(6.25), '6,3 mm');
+  assert.equal(fmtMm(6.25), '6,2 mm'); // truncado, nunca redondeado (docs/21)
+  assert.equal(fmtMm(0.19), '0,1 mm');
+  assert.equal(fmtMm(2.3), '2,3 mm');
   assert.equal(fmtMm('13'), '13,0 mm');
   assert.equal(fmtPesos(50000), '$ 50.000');
 });
@@ -36,4 +38,12 @@ test('plural', () => {
   assert.equal(plural(1, 'alerta'), '1 alerta');
   assert.equal(plural(0, 'alerta'), '0 alertas');
   assert.equal(plural(1500, 'vez', 'veces'), '1.500 veces');
+});
+
+import { comaDecimal } from '../../assets/js/domain/formato.js';
+test('comaDecimal: punto decimal entre dígitos pasa a coma; el resto del texto no cambia', () => {
+  assert.equal(comaDecimal('Neumático crítico: 4.2 mm (límite 5 mm)'), 'Neumático crítico: 4,2 mm (límite 5 mm)');
+  assert.equal(comaDecimal(0.5), '0,5');
+  assert.equal(comaDecimal(null), '');
+  assert.equal(comaDecimal('Fin de frase. Otra 12.'), 'Fin de frase. Otra 12.');
 });

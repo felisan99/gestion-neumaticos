@@ -3,10 +3,12 @@ import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { normalizarPatente, claveBusqueda, buscarVehiculos, coincidenciaExacta } from '../../assets/js/domain/vehiculo-busqueda.js';
 import {
-  layoutRuedas, geometriaDiagrama, ejeDePosicion, umbralesDe, nivelDesgaste, colorDesgaste, colorTexto, contraste, muestrasLeyenda,
+  layoutRuedas, geometriaDiagrama, ejeDePosicion, umbralesDe, nivelDesgaste, colorDesgaste, colorTexto, contraste, muestrasLeyenda, NIVEL_INFO,
 } from '../../assets/js/domain/vehiculo-diagrama.js';
+import { SIMBOLO_ESTADO_NEUMATICO } from '../../assets/js/core/componentes.js';
+import { severidadLabel } from '../../assets/js/domain/flota.js';
 import { mediana, referenciaTasas, evaluarDesgaste, MIN_MUESTRAS } from '../../assets/js/domain/desgaste-flota.js';
-import { serieDesgaste, datosGrafico, mmMedicion } from '../../assets/js/domain/grafico-desgaste.js';
+import { serieDesgaste, mmMedicion } from '../../assets/js/domain/grafico-desgaste.js';
 
 describe('normalización de búsqueda', () => {
   test('normalizarPatente = public.normalizar_patente (mayúsculas, sin espacios, vacío -> null)', () => {
@@ -104,6 +106,29 @@ describe('layoutRuedas', () => {
     const l = layoutRuedas([1, 1, 0, -3, 100, 'x', 2], 10);
     assert.deepEqual(l.ruedas.filter(r => r.presente).map(r => r.posicion), [1, 2]);
   });
+  test('con distribución del catálogo los ejes salen de ella (6x2, 6x4, 4x2) y posiciones consecutivas', () => {
+    const forma = l => l.ejes.map(e => e.ruedas.map(r => r.posicion).join('-')).join(' | ');
+    const l62 = layoutRuedas([1, 2, 3], '6x2');
+    assert.equal(forma(l62), '1-2 | 3-4-5-6 | 7-8');
+    assert.deepEqual(l62.ejes.map(e => e.dual), [false, true, false]);
+    assert.equal(l62.ruedas.length, 8);
+    assert.equal(l62.tipo, 10);
+    assert.equal(l62.ruedas.filter(r => r.presente).length, 3);
+    assert.equal(forma(layoutRuedas([], '6x4')), '1-2 | 3-4-5-6 | 7-8-9-10');
+    assert.equal(forma(layoutRuedas([1, 2, 3, 4, 5, 6], '4x2')), '1-2 | 3-4-5-6');
+    assert.equal(layoutRuedas([], '8x4').tipo, 16);
+  });
+  test('con distribución, una posición fuera de ella no se pierde: eje extra; el auxilio queda igual', () => {
+    const l = layoutRuedas([1, 9, 99], '6x2');
+    assert.equal(l.ruedas.length, 9);
+    assert.equal(l.ruedas.find(r => r.posicion === 9).presente, true);
+    assert.equal(l.auxilios.length, 1);
+  });
+  test('distribución nula, «otra» o numérica: igual que por tipo_ruedas', () => {
+    assert.equal(layoutRuedas([], 10).ruedas.length, 10);
+    assert.equal(layoutRuedas([], 'otra').ruedas.length, 10);
+    assert.equal(layoutRuedas([], 16).ruedas.length, 16);
+  });
   test('ejeDePosicion', () => {
     assert.deepEqual([1, 2, 3, 6, 7, 10, 11, 14, 15, 16, 17, 20, 21, 99].map(ejeDePosicion), [1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 0]);
   });
@@ -144,26 +169,25 @@ describe('escala de color', () => {
     assert.equal(nivelDesgaste(5, u), 'bajo');
     assert.equal(nivelDesgaste(4.9, u), 'critico');
     assert.equal(nivelDesgaste(3.1, u), 'critico');
-    assert.equal(nivelDesgaste(3, u), 'retiro');
+    assert.equal(nivelDesgaste(3, u), 'critico', '3,0 mm es mayor desgaste (límite exacto, no está estrictamente bajo el umbral)');
+    assert.equal(nivelDesgaste(2.99, u), 'retiro', '2,99 mm ya es desgaste límite');
     assert.equal(nivelDesgaste(0, u), 'retiro');
     assert.equal(nivelDesgaste(null, u), 'sin_datos');
     assert.equal(nivelDesgaste('', u), 'sin_datos');
   });
-  test('>= bajo: verde pleno, siempre el mismo; <= retiro: rojo intenso', () => {
-    assert.equal(colorDesgaste(8, u).hex, colorDesgaste(20, u).hex);
-    assert.equal(colorDesgaste(3, u).hex, colorDesgaste(0.5, u).hex);
-    assert.equal(colorDesgaste(8, u).hex, '#9cbea0');
-    assert.equal(colorDesgaste(3, u).hex, '#8c3e46');
+  test('un color por tramo (decisión del 2026-11-27): bueno verde, poco ámbar, mayor naranja, límite rojo', () => {
+    assert.equal(colorDesgaste(20, u).hex, '#4F6B26');
+    assert.equal(colorDesgaste(8, u).hex, '#4F6B26');
+    assert.equal(colorDesgaste(7.999, u).hex, '#B9791A');
+    assert.equal(colorDesgaste(5, u).hex, '#B9791A');
+    assert.equal(colorDesgaste(4.9, u).hex, '#C2570C');
+    assert.equal(colorDesgaste(3, u).hex, '#C2570C', '3,0 mm es mayor desgaste: naranja, no rojo');
+    assert.equal(colorDesgaste(2.99, u).hex, '#B3362A', '2,99 mm ya es desgaste límite: rojo');
+    assert.equal(colorDesgaste(0.5, u).hex, '#B3362A');
   });
-  test('tramos: amarillo bajo el umbral bajo, naranja en crítico, rojo cerca del retiro', () => {
-    assert.equal(colorDesgaste(7.999, u).hex, '#eed082');
-    assert.equal(colorDesgaste(5, u).hex, '#e6a578');
-    assert.equal(colorDesgaste(3.0001, u).hex, '#d4766a');
-  });
-  test('continua dentro de cada tramo (sin saltos) y sin dato = hex null', () => {
-    const paso = (a, b) => colorDesgaste(a, u).rgb.reduce((s, c, i) => s + Math.abs(c - colorDesgaste(b, u).rgb[i]), 0);
-    assert.ok(paso(6.5, 6.4) < 12);
-    assert.ok(paso(4.05, 4.0) < 12);
+  test('sin degradé: todo el tramo tiene el mismo color; sin dato = hex null', () => {
+    assert.equal(colorDesgaste(6.5, u).hex, colorDesgaste(6.4, u).hex);
+    assert.equal(colorDesgaste(4.05, u).hex, colorDesgaste(4.0, u).hex);
     assert.equal(colorDesgaste(null, u).hex, null);
   });
   test('respeta umbrales personalizados del cliente', () => {
@@ -188,6 +212,20 @@ describe('escala de color', () => {
     assert.deepEqual(l.map(x => x.clave), ['ok', 'bajo', 'critico', 'retiro']);
     assert.ok(l.every(x => x.simbolo && x.texto && x.hex));
   });
+  test('símbolo de cada categoría es el mismo en el diagrama y en los chips de resumen', () => {
+    assert.equal(NIVEL_INFO.ok.simbolo, SIMBOLO_ESTADO_NEUMATICO.nuevo);
+    assert.equal(NIVEL_INFO.bajo.simbolo, SIMBOLO_ESTADO_NEUMATICO.poco_desgaste);
+    assert.equal(NIVEL_INFO.critico.simbolo, SIMBOLO_ESTADO_NEUMATICO.mayor_desgaste, 'mayor desgaste usa el mismo símbolo en diagrama y chips');
+    assert.equal(NIVEL_INFO.retiro.simbolo, SIMBOLO_ESTADO_NEUMATICO.desgaste_limite, 'desgaste límite usa el mismo símbolo en diagrama y chips');
+    assert.equal(NIVEL_INFO.sin_datos.simbolo, SIMBOLO_ESTADO_NEUMATICO.desconocido);
+  });
+});
+
+test('el detalle no repite las alertas: sin tarjeta «Alertas» ni consulta a v_alertas', async () => {
+  assert.equal(severidadLabel(3), 'Alta');
+  const { readFileSync } = await import('node:fs');
+  const src = readFileSync(new URL('../../assets/js/views/vehiculo-detalle.js', import.meta.url), 'utf8');
+  assert.doesNotMatch(src, /Crítica|v_alertas|<h4>Alertas<\/h4>/);
 });
 
 describe('desgaste mayor al normal', () => {
@@ -241,33 +279,45 @@ describe('desgaste mayor al normal', () => {
 });
 
 describe('gráfico de desgaste', () => {
-  const u = { bajo: 8, critico: 5, retiro: 3 };
-  const med = (dias, prom) => ({ created_at: new Date(Date.UTC(2026, 0, 1 + dias)).toISOString(), promedio: prom });
+  const med = (dias, prom) => ({ created_at: new Date(Date.UTC(2026, 0, 1 + dias)).toISOString(), mm1: prom, mm2: prom, mm3: prom, promedio: prom });
   test('serie ordenada por fecha y sin mediciones vacías', () => {
     const s = serieDesgaste([med(10, 9), med(0, 12), { created_at: 'x', promedio: 5 }, { created_at: med(5).created_at, mm1: null }]);
     assert.deepEqual(s.map(p => p.mm), [12, 9]);
   });
-  test('mmMedicion cae al promedio de huellas', () => assert.equal(mmMedicion({ mm1: 10, mm2: 8, mm3: null }), 9));
-  test('sin puntos -> null', () => assert.equal(datosGrafico([], u, 0.5), null));
-  test('líneas de umbrales ordenadas (bajo arriba) y proyección hacia el retiro', () => {
-    const d = datosGrafico(serieDesgaste([med(0, 12), med(28, 10), med(56, 8)]), u, 1);
-    const y = Object.fromEntries(d.umbrales.map(x => [x.clave, x.y]));
-    assert.ok(y.bajo < y.critico && y.critico < y.retiro);
-    assert.ok(d.proyeccion);
-    assert.ok(Math.abs(d.proyeccion.y2 - y.retiro) < 0.01, 'la proyección termina en el umbral de retiro');
-    assert.equal(d.proyeccion.semanas, 5);
-    assert.ok(d.proyeccion.x2 > d.proyeccion.x1);
-    assert.ok(d.puntos.every(p => p.x >= 0 && p.x <= d.ancho && p.y >= 0 && p.y <= d.alto));
+  // RN-01: la serie es la huella mínima; sin una huella no hay punto (no se inventa un mínimo con dos).
+  test('mmMedicion es la huella mínima; sin una huella, null', () => {
+    assert.equal(mmMedicion({ mm1: 10, mm2: 8, mm3: 9 }), 8);
+    assert.equal(mmMedicion({ mm1: 10, mm2: 8, mm3: null }), null);
   });
-  test('sin tasa o ya bajo el retiro no hay proyección; un solo punto es válido', () => {
-    assert.equal(datosGrafico(serieDesgaste([med(0, 12), med(10, 11)]), u, null).proyeccion, null);
-    assert.equal(datosGrafico(serieDesgaste([med(0, 12), med(10, 2)]), u, 1).proyeccion, null);
-    const uno = datosGrafico(serieDesgaste([med(0, 12)]), u, 0.5);
-    assert.equal(uno.puntos.length, 1);
-    assert.ok(Number.isFinite(uno.puntos[0].x));
+});
+
+describe('detalle del vehículo: una sola fuente de estado (docs/21)', () => {
+  const leer = async ruta => (await import('node:fs')).readFileSync(new URL(ruta, import.meta.url), 'utf8');
+  test('la vista no lleva colores sueltos ni la escala continua vieja', async () => {
+    const src = await leer('../../assets/js/views/vehiculo-detalle.js');
+    assert.doesNotMatch(src, /#[0-9a-fA-F]{3,8}\b/, 'sin hex en la vista: los colores salen de variables CSS');
+    // «proyeccion» como nombre suelto era la vieja función de la vista; el campo aviso.proyeccion (domain/panel-rueda.js) sí puede estar.
+    assert.doesNotMatch(src, /colorDesgaste|NIVEL_INFO|vd-leyenda|(?<!\.)proyeccion\b/);
+    assert.match(src, /wearStatus/);
   });
-  test('proyección muy lejana se acota a 52 semanas', () => {
-    const d = datosGrafico(serieDesgaste([med(0, 12), med(7, 11.99)]), u, 0.01);
-    assert.equal(d.proyeccion.truncada, true);
+  test('los chips filtran por una acción con aria-pressed; no hay chip del total y tocar el activo limpia el filtro', async () => {
+    const src = await leer('../../assets/js/views/vehiculo-detalle.js');
+    assert.match(src, /data-action="detalleFiltro"/);
+    assert.match(src, /aria-pressed="\$\{filtro === clave\}"/);
+    assert.doesNotMatch(src, /vd-chip-total/);
+    assert.match(src, /clave && clave !== filtro \? clave : null/);
+  });
+  test('el detalle va a la vista, sin «Ver más» ni «Ver datos» y con las últimas 5 mediciones en una tabla', async () => {
+    const src = await leer('../../assets/js/views/vehiculo-detalle.js');
+    assert.match(src, /<h4>Medición actual<\/h4>/);
+    assert.doesNotMatch(src, /umbral \$\{rango\}|ya se alcanzó/);
+    assert.match(src, /const ULTIMAS = 5;/);
+    assert.doesNotMatch(src, /Ver más|Ver datos|Ocultar datos|masAbierto|class="vd-mas"/);
+    assert.doesNotMatch(src, /Desgaste mayor al normal/);
+  });
+  test('la cabecera muestra todas las acciones del vehículo, sin menú «Más» ni el recuadro de alertas repetido', async () => {
+    const src = await leer('../../assets/js/views/vehiculo-detalle.js');
+    assert.doesNotMatch(src, /menuMas|partesRecuadro/);
+    assert.match(src, /vd-cab-peligro/);
   });
 });

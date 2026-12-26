@@ -2,6 +2,7 @@
 // Reglas: el estado nunca se comunica solo con color (siempre hay texto + símbolo), y todo estado vacío o de error
 // explica qué hacer. Los textos van en español claro.
 import { html } from './html.js';
+import { ESTADOS } from '../domain/estado-desgaste.js';
 
 // Chip de estado: color + símbolo + texto. cls = green | orange | red | gray (clases .badge de styles.css).
 export function chip(cls, texto, simbolo = '●') {
@@ -9,14 +10,17 @@ export function chip(cls, texto, simbolo = '●') {
 }
 
 const ESTADO_NEUMATICO = {
-  ok: { cls: 'green', lbl: 'OK', sim: '✓' },
-  bajo: { cls: 'orange', lbl: 'Bajo', sim: '▲' },
-  critico: { cls: 'red', lbl: 'Crítico', sim: '✕' },
-  sin_datos: { cls: 'gray', lbl: 'Sin datos', sim: '–' },
+  nuevo: { cls: 'green', lbl: ESTADOS.bueno.texto, sim: ESTADOS.bueno.simbolo },
+  poco_desgaste: { cls: 'blue', lbl: ESTADOS.poco.texto, sim: ESTADOS.poco.simbolo },
+  mayor_desgaste: { cls: 'orange', lbl: ESTADOS.mayor.texto, sim: ESTADOS.mayor.simbolo },
+  desgaste_limite: { cls: 'red', lbl: ESTADOS.limite.texto, sim: ESTADOS.limite.simbolo },
+  desconocido: { cls: 'gray', lbl: ESTADOS.sinDatos.texto, sim: '–' },
 };
-// Estado de un neumático o vehículo: ok / bajo / critico / sin_datos (cualquier otro valor se muestra como sin datos).
+export const SIMBOLO_ESTADO_NEUMATICO = Object.fromEntries(Object.entries(ESTADO_NEUMATICO).map(([k, v]) => [k, v.sim]));
+// Estado de un neumático o vehículo: nuevo / poco_desgaste / mayor_desgaste / desgaste_limite / desconocido
+// (cualquier otro valor se muestra como desconocido). El símbolo y el texto acompañan al color (docs/14 §5).
 export function chipEstado(estado) {
-  const e = ESTADO_NEUMATICO[estado] || ESTADO_NEUMATICO.sin_datos;
+  const e = ESTADO_NEUMATICO[estado] || ESTADO_NEUMATICO.desconocido;
   return chip(e.cls, e.lbl, e.sim);
 }
 
@@ -33,7 +37,7 @@ export function estadoCarga(texto = 'Cargando…') {
 
 // Estado de error con acción de reintentar: reintentar = nombre de la acción (data-action) que vuelve a cargar la vista.
 export function estadoError(mensaje, reintentar) {
-  return html`<div class="empty-state error-state" role="alert"><div class="empty-title">No se pudieron cargar los datos</div><div class="empty-sub">${mensaje || 'Revisar la conexión y reintentar.'}</div>${reintentar ? html`<div class="empty-action">${boton({ label: 'Reintentar', action: reintentar, primaria: true })}</div>` : ''}</div>`;
+  return html`<div class="empty-state error-state" role="alert"><div class="empty-title">No se pudieron cargar los datos</div><div class="empty-sub">${mensaje || (globalThis.navigator?.onLine === false ? 'Revisar la conexión y reintentar.' : 'Reintentar. Si el problema sigue, avisar a Neumet.')}</div>${reintentar ? html`<div class="empty-action">${boton({ label: 'Reintentar', action: reintentar, primaria: true })}</div>` : ''}</div>`;
 }
 
 // Mini vehículo (SVG liviano): ruedas coloreadas por desgaste y las señaladas con trazo oscuro. El nombre de la

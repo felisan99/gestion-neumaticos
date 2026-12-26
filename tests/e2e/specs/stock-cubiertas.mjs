@@ -7,9 +7,12 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { flujo, irA, texto, abrirDetallePorMatricula } from '../lib/flujo.mjs';
 import { DEMO, json } from '../lib/verdad.mjs';
+import { nombrePos } from '../../../assets/js/domain/cambio-neumatico.js';
+import { etiquetaCoche } from '../../../assets/js/domain/coche.js';
+import { fmtNum } from '../../../assets/js/domain/formato.js';
 
 const OTRA = `(select id from public.clientes where nombre = 'Otra Empresa SA')`;
-const RECHAZO = [{ ruta: /rpc\/(stock_cubierta_|neumatico_cambiar)/, status: [400, 403, 404, 409, 500] }];
+const RECHAZO = [{ ruta: /rpc\/(stock_cubierta_|stock_cubiertas_agregar_lote|neumatico_cambiar)/, status: [400, 403, 404, 409, 500] }];
 const ETQ = { nuevo: 'Nuevo', usado: 'Usado', reparado: 'Reparado', recauchutado: 'Recauchutado' };
 
 const cubiertas = (env, donde = 'true') => json(env, `select n.id, n.cliente_id, n.numero_quema, n.marca, n.modelo, n.condicion, n.estado, n.vehiculo_id, n.posicion, n.sucursal_id,
@@ -35,12 +38,14 @@ const rpc = (p, nombre, args) => p.eval(`import('/assets/js/core/supabase.js').t
 const leerApi = (p, ruta) => p.eval(`fetch('/rest/v1/${ruta}', { headers: { Authorization: 'Bearer ' + window.__E2E.jwt, apikey: 'x' } }).then(r => r.json())`);
 const elegir = (p, sel, valor) => p.eval(`(() => { const s = document.querySelector(${JSON.stringify(sel)}); s.value = ${JSON.stringify(String(valor))}; s.dispatchEvent(new Event('change', { bubbles: true })); })()`);
 const poner = (p, sel, valor) => p.eval(`(() => { const e = document.querySelector(${JSON.stringify(sel)}); e.value = ${JSON.stringify(String(valor))}; e.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+// Fila i del lote de alta (quema o DOT); el alta por lote reemplazó al formulario de una cubierta.
+const ponerFila = (p, i, campo, valor) => p.eval(`(() => { const e = document.querySelectorAll(${JSON.stringify(campo === 'dot' ? '#lote-filas .lote-dot' : '#lote-filas .lote-quema')})[${i}]; e.value = ${JSON.stringify(valor)}; e.dispatchEvent(new Event('input', { bubbles: true })); })()`);
 const toast = (p, re) => p.esperar(`${re}.test(document.querySelector('#toast-msg').textContent)`, { que: `aviso ${re}` });
 const quemasUI = p => p.eval(`[...document.querySelectorAll('#stk-lista .stk-fila')].map(f => f.querySelector('.stk-quema').firstChild.textContent.trim())`);
 
 async function abrirStock(p, n) {
   await irA(p, 'stock');
-  await p.esperar(n === 0 ? `/Sin cubiertas en stock/.test(document.querySelector('#stk-lista').innerText)`
+  await p.esperar(n === 0 ? `/Sin neumáticos en stock/.test(document.querySelector('#stk-lista').innerText)`
     : `document.querySelectorAll('#stk-lista .stk-fila').length === ${n}`, { que: `${n} cubiertas en la lista de Stock` });
 }
 async function seleccionarRueda(p, pos) {
@@ -50,7 +55,7 @@ async function seleccionarRueda(p, pos) {
 
 export function registrar(env) {
   // ---- Lectura: cada rol ve lo suyo --------------------------------------------------------------------------------
-  test('Stock (global): la lista coincide con las cubiertas del cliente en la base y no incluye las de otro cliente', async () => {
+  test('Stock (global): la lista coincide con los neumáticos del cliente en la base y no incluye las de otro cliente', async () => {
     const esperadas = cubiertas(env, `n.cliente_id = ${DEMO}`);
     assert.equal(esperadas.length, 12, 'el demo trae 12 cubiertas individuales');
     await flujo(env, 'lista', 'global', async p => {
@@ -61,7 +66,7 @@ export function registrar(env) {
       assert.deepEqual(ui, esperadas.map(c => ({ quema: c.numero_quema, cond: ETQ[c.condicion], ubic: c.ubicacion, marca: c.marca })));
       const t = await texto(p, '#view-stock');
       assert.doesNotMatch(t, /MarcaAjena|OTRA-Q1|Modelo Z/);
-      assert.match(t, /12 cubiertas · Nuevo 6 · Usado 2 · Reparado 2 · Recauchutado 2/);
+      assert.match(t, /12 neumáticos · Nuevo 6 · Usado 2 · Reparado 2 · Recauchutado 2/);
       assert.equal(await p.eval(`!!document.querySelector('#btn-cubierta-nueva').offsetParent`), true, 'el perfil global puede agregar');
       assert.equal(await p.eval(`!!document.querySelector('#filter-cliente-stock').offsetParent`), false, 'sin filtro de cliente');
       assert.equal(await p.eval(`!!document.querySelector('#sec-selector').offsetParent`), false, 'el selector de vehículos no se muestra en Stock');
@@ -95,6 +100,36 @@ export function registrar(env) {
     });
   });
 
+  test('Stock (global): la columna Rendimiento coincide con v_km_cubierta y el CSV cuenta todos los neumáticos del cliente', async () => {
+    const esperadas = cubiertas(env, `n.cliente_id = ${DEMO}`);
+    const km = json(env, `select n.numero_quema, k.km_totales, k.km_confiable from public.neumaticos n
+      left join public.v_km_cubierta k on k.neumatico_id = n.id where n.cliente_id = ${DEMO} and n.vehiculo_id is null order by n.numero_quema`);
+    const porQuema = new Map(km.map(k => [k.numero_quema, k]));
+    const total = Number(env.sql(`select count(*) from public.neumaticos where cliente_id = ${DEMO}`));
+    await flujo(env, 'rendimiento-global', 'global', async p => {
+      await abrirStock(p, esperadas.length);
+      const ui = await p.eval(`[...document.querySelectorAll('#stk-lista .stk-fila')].map(f => ({
+        quema: f.querySelector('.stk-quema').firstChild.textContent.trim(), rend: f.querySelector('.stk-rend').firstChild.textContent.trim() }))`);
+      assert.deepEqual(ui, esperadas.map(c => {
+        const k = porQuema.get(c.numero_quema);
+        const rend = k && k.km_totales !== null ? `${fmtNum(k.km_totales)} km${k.km_confiable ? '' : ' aprox.'}` : 'Sin dato';
+        return { quema: c.numero_quema, rend };
+      }));
+      await p.click('#btn-stock-csv');
+      await toast(p, /^CSV exportado/);
+      assert.equal(await p.eval(`document.querySelector('#toast-msg').textContent`), `CSV exportado (${total} filas)`);
+    });
+  });
+
+  test('Stock (salto): la sucursal no pide costos de los neumáticos (v_costo_cubierta) y no ve el botón de exportar', async () => {
+    await flujo(env, 'rendimiento-sucursal', 'salto', async p => {
+      const desde = env.peticiones.length;
+      await abrirStock(p, 0);
+      assert.equal(await p.eval(`!!document.querySelector('#btn-stock-csv').offsetParent`), false, 'sin Exportar CSV');
+      assert.deepEqual(env.peticiones.slice(desde).filter(r => /v_costo_/.test(r.path)), []);
+    });
+  });
+
   for (const rol of ['salto', 'montevideo']) {
     test(`Stock (${rol}): el perfil de sucursal no ve cubiertas ni puede gestionarlas`, async () => {
       const antes = foto(env);
@@ -104,7 +139,7 @@ export function registrar(env) {
         assert.equal(await p.eval(`!!document.querySelector('#btn-cubierta-nueva').offsetParent`), false, 'sin botón de alta');
         assert.equal(await p.eval(`document.querySelectorAll('#stk-lista [data-action^="cubierta"]').length`), 0);
         assert.equal(await p.eval(`!!document.querySelector('#stock-lotes').offsetParent`), false, 'sin lotes');
-        // API directa: ninguna cubierta (neumáticos sin vehículo) ni sus eventos
+        // API directa: ningún neumático (neumáticos sin vehículo) ni sus eventos
         assert.deepEqual(await leerApi(p, 'neumaticos?select=id&vehiculo_id=is.null'), []);
         assert.deepEqual(await leerApi(p, 'eventos_neumatico?select=id&vehiculo_id=is.null'), []);
         // Escrituras: rechazadas con 42501
@@ -149,9 +184,9 @@ export function registrar(env) {
       ]);
       for (const x of r) assert.equal(x.error && x.error.code, '42501', JSON.stringify(x));
       // Tampoco puede montar una cubierta de Demo ni en un vehículo de Demo
-      const m1 = await rpc(p, 'neumatico_cambiar', { p_vehiculo_id: vehMio, p_posicion: 1, p_destino_viejo: 'baja', p_motivo: 'x', p_cubierta_id: demo.id });
+      const m1 = await rpc(p, 'neumatico_cambiar', { p_vehiculo_id: vehMio, p_posicion: 1, p_destino_viejo: 'baja', p_motivo: null, p_motivo_codigo: 'desgaste', p_cubierta_id: demo.id });
       assert.equal(m1.error && m1.error.code, 'P0002');
-      const m2 = await rpc(p, 'neumatico_cambiar', { p_vehiculo_id: Number(env.sql(`select id from public.vehiculos where patente = 'DEMO001'`)), p_posicion: 1, p_destino_viejo: 'baja', p_motivo: 'x', p_cubierta_id: mias[0].id });
+      const m2 = await rpc(p, 'neumatico_cambiar', { p_vehiculo_id: Number(env.sql(`select id from public.vehiculos where patente = 'DEMO001'`)), p_posicion: 1, p_destino_viejo: 'baja', p_motivo: null, p_motivo_codigo: 'desgaste', p_cubierta_id: mias[0].id });
       assert.equal(m2.error && m2.error.code, '42501');
     }, { http: RECHAZO });
     assert.equal(foto(env), antes, 'la base no cambió');
@@ -161,7 +196,7 @@ export function registrar(env) {
     await flujo(env, 'buscador-quema-stock', 'global', async p => {
       await irA(p, 'alertas');
       await p.escribir('#busq-global-input', 'S-005');
-      await p.esperar(`[...document.querySelectorAll('#busq-global-res .busq-op')].some(b => /Quema S-005/.test(b.textContent) && /En stock/.test(b.textContent) && /Salto/.test(b.textContent))`, { que: 'resultado de la cubierta S-005' });
+      await p.esperar(`[...document.querySelectorAll('#busq-global-res .busq-op')].some(b => /Quema S-005/.test(b.textContent) && /En stock/.test(b.textContent) && /Salto/.test(b.textContent))`, { que: 'resultado del neumático S-005' });
       await p.enter();
       await p.esperar(`document.querySelector('#view-stock').classList.contains('active') && document.querySelectorAll('#stk-lista .stk-fila').length === 1`, { que: 'Stock filtrado por la quema' });
       assert.equal(await p.eval(`document.querySelector('#search-stock').value`), 'S-005');
@@ -194,22 +229,27 @@ export function registrar(env) {
     await flujo(env, 'alta', 'global', async p => {
       await abrirStock(p, antesN);
       await p.click('#btn-cubierta-nueva');
-      await p.esperar(`document.querySelector('#modal-cubierta').classList.contains('show')`, { que: 'modal de alta' });
-      assert.equal(await p.eval(`!!document.querySelector('#cb-cliente-wrap').offsetParent`), false, 'el global no elige cliente');
-      assert.deepEqual(await p.eval(`[...document.querySelectorAll('#cb-sucursal option')].map(o => o.textContent)`), ['Sin sucursal', 'Montevideo', 'Salto']);
-      // Quema repetida en el cliente (sin distinguir mayúsculas): mensaje claro y nada cambia
-      await poner(p, '#cb-quema', 's-001'); await poner(p, '#cb-marca', 'Marca E2E');
-      await p.click('#cb-guardar');
-      await p.esperar(`/Ese número de quema ya está registrado/.test(document.querySelector('#cb-error').textContent)`, { que: 'aviso de quema repetida' });
-      assert.equal(await p.eval(`document.querySelector('#modal-cubierta').classList.contains('show')`), true);
+      await p.esperar(`document.querySelector('#modal-lote').classList.contains('show')`, { que: 'modal de alta por lote' });
+      assert.equal(await p.eval(`!!document.querySelector('#lt-cliente-wrap').offsetParent`), false, 'el global no elige cliente');
+      assert.deepEqual(await p.eval(`[...document.querySelectorAll('#lt-sucursal option')].map(o => o.textContent)`), ['Sin sucursal', 'Montevideo', 'Salto']);
+      // Quema repetida en el cliente: el RPC rechaza el lote entero, el aviso va a la fila y nada cambia
+      await poner(p, '#lt-marca', 'Marca E2E'); await poner(p, '#lt-mm', '16');
+      await ponerFila(p, 0, 'quema', 's-001'); await ponerFila(p, 0, 'dot', '0826');
+      await p.click('#lt-guardar');
+      await p.esperar(`/Ya existe un neumático con la quema s-001/i.test(document.querySelector('#lote-error').textContent)`, { que: 'aviso de quema repetida' });
+      assert.equal(await p.eval(`document.querySelector('#modal-lote').classList.contains('show')`), true);
       assert.equal(cubiertas(env, `n.cliente_id = ${DEMO}`).length, antesN);
       // «OTRA-Q1» pertenece a otro cliente: para Demo es una quema libre (única por cliente)
-      await poner(p, '#cb-quema', ' OTRA-Q1 '); await poner(p, '#cb-modelo', 'Modelo E2E');
-      await poner(p, '#cb-fecha', '2026-02-03'); await poner(p, '#cb-precio', '123.45');
-      await elegir(p, '#cb-sucursal', salto);
-      await p.click('#cb-guardar');
-      await toast(p, /Cubierta agregada/);
-      await p.esperar(`document.querySelectorAll('#stk-lista .stk-fila').length === ${antesN + 1} && !document.querySelector('#modal-cubierta').classList.contains('show')`, { que: 'cubierta nueva en la lista' });
+      // Lote de dos: la primera fila es la de la quema repetida, corregida; la segunda, nueva
+      await ponerFila(p, 0, 'quema', ' OTRA-Q1 ');
+      await p.click('#modal-lote [data-action="loteAgregarFila"]');
+      await ponerFila(p, 1, 'quema', 'OTRA-Q2'); await ponerFila(p, 1, 'dot', '0826');
+      await poner(p, '#lt-modelo', 'Modelo E2E');
+      await poner(p, '#lt-fecha', '2026-02-03'); await poner(p, '#lt-precio', '123.45');
+      await elegir(p, '#lt-sucursal', salto);
+      await p.click('#lt-guardar');
+      await toast(p, /2 neumáticos agregados al stock/);
+      await p.esperar(`document.querySelectorAll('#stk-lista .stk-fila').length === ${antesN + 2} && !document.querySelector('#modal-lote').classList.contains('show')`, { que: 'cubiertas nuevas en la lista' });
     }, { http: RECHAZO });
     const c = unaCubierta(env, 'OTRA-Q1');
     assert.deepEqual({ ...c, id: 0, idneumatico: /^CB-\d+-[0-9a-f]{8}$/.test(c.idneumatico) }, {
@@ -221,6 +261,99 @@ export function registrar(env) {
     assert.equal(Number(env.sql(`select count(*) from public.neumaticos where lower(numero_quema) = 'otra-q1'`)), 2, 'una por cliente');
   });
 
+  test('Stock (global): «Enviar a recauchutar» desde la fila abre el modal con la cubierta elegida y Enter envía una sola vez', async () => {
+    const c = unaCubierta(env, 'S-011');
+    assert.ok(c && c.estado === 'almacenado');
+    const abiertos = () => Number(env.sql(`select count(*) from public.recauchutados where neumatico_id = ${c.id}`));
+    assert.equal(abiertos(), 0);
+    await flujo(env, 'enviar-desde-stock', 'global', async p => {
+      await abrirStock(p, cubiertas(env, `n.cliente_id = ${DEMO}`).length);
+      await p.click(`[data-cubierta="${c.id}"] [data-action="recaEnviar"]`);
+      await p.esperar(`document.querySelector('#modal-reca').classList.contains('show')`, { que: 'modal de envío' });
+      assert.equal(await p.eval(`document.querySelector('#reca-cubierta').value`), String(c.id), 'la cubierta llega elegida');
+      assert.equal(await p.eval(`!!document.querySelector('#reca-cubierta-buscar').offsetParent`), true, 'el buscador de cubiertas está visible');
+      // El foco inicial queda en el proveedor (lo único que falta) y «Enter» envía.
+      await p.esperar(`document.activeElement && document.activeElement.id === 'reca-proveedor'`, { que: 'foco en el proveedor' });
+      await p.escribir('#reca-proveedor', 'Recauchutadora E2E');
+      await p.enter(); await p.enter(); // doble Enter: un solo envío
+      await toast(p, /^S-011 enviado a Recauchutadora E2E$/);
+      await p.esperar(`!document.querySelector('#modal-reca').classList.contains('show')`, { que: 'modal cerrado' });
+      assert.equal(await p.eval(`!!document.querySelector('[data-cubierta="${c.id}"] [data-action="recaEnviar"]')`), false, 'la cubierta enviada ya no ofrece el envío');
+    });
+    assert.equal(abiertos(), 1, 'un solo proceso, aunque llegaron dos Enter');
+  });
+
+  test('Recauchutado (global): el buscador del modal filtra por quema, marca o modelo y Enter envía la cubierta elegida', async () => {
+    const c = unaCubierta(env, 'S-012');
+    assert.ok(c && c.estado === 'almacenado');
+    const abiertos = () => Number(env.sql(`select count(*) from public.recauchutados where neumatico_id = ${c.id}`));
+    assert.equal(abiertos(), 0);
+    await flujo(env, 'enviar-desde-recauchutado', 'global', async p => {
+      await irA(p, 'stock');
+      await p.click('#view-stock [data-neu-tab="recauchutado"]');
+      await p.esperar(`document.querySelector('#view-recauchutado').classList.contains('active')`, { que: 'vista Recauchutado' });
+      // loadRecauchutado() carga cubiertas y procesos de forma asíncrona: esperar a que desaparezca el spinner.
+      await p.esperar(`!document.querySelector('#reca-lista .loading-state')`, { que: 'vista Recauchutado cargada' });
+      await p.click('#btn-reca-enviar');
+      await p.esperar(`document.querySelector('#modal-reca').classList.contains('show')`, { que: 'modal de envío' });
+      // El foco empieza en el buscador de cubiertas.
+      await p.esperar(`document.activeElement && document.activeElement.id === 'reca-cubierta-buscar'`, { que: 'foco en el buscador' });
+      await poner(p, '#reca-cubierta-buscar', 'S-012');
+      await p.esperar(`document.querySelector('#reca-cubierta-lista').textContent.includes('S-012')`, { que: 'el buscador muestra S-012' });
+      await p.click('#reca-cubierta-lista .reca-cubierta-fila input[value="' + c.id + '"]');
+      await p.esperar(`document.querySelector('#reca-cubierta').value === ${JSON.stringify(String(c.id))}`, { que: 'S-012 seleccionada' });
+      await p.escribir('#reca-proveedor', 'Recauchutadora E2E');
+      await p.enter();
+      await toast(p, /^S-012 enviado a Recauchutadora E2E$/);
+      await p.esperar(`!document.querySelector('#modal-reca').classList.contains('show')`, { que: 'modal cerrado' });
+    });
+    assert.equal(abiertos(), 1);
+  });
+
+  test('Recauchutado (global): el buscador del modal muestra el texto completo de cada fila (quema · marca modelo · condición · sucursal)', async () => {
+    const c = unaCubierta(env, 'S-001');
+    assert.ok(c && c.estado === 'almacenado');
+    await flujo(env, 'reca-texto-fila', 'global', async p => {
+      await irA(p, 'stock');
+      await p.click('#view-stock [data-neu-tab="recauchutado"]');
+      await p.esperar(`!document.querySelector('#reca-lista .loading-state')`, { que: 'vista Recauchutado cargada' });
+      await p.click('#btn-reca-enviar');
+      await p.esperar(`document.querySelector('#modal-reca').classList.contains('show')`, { que: 'modal de envío' });
+      await p.esperar(`document.querySelector('#reca-cubierta-lista').textContent.includes('S-001')`, { que: 'S-001 en la lista inicial' });
+      const esperado = `${c.numero_quema} · ${[c.marca, c.modelo].filter(Boolean).join(' ')} · ${ETQ[c.condicion]} · ${c.ubicacion}`;
+      const actual = await p.eval(`document.querySelector('#reca-cubierta-lista .reca-cubierta-fila input[value="${c.id}"]')?.closest('label')?.textContent.trim()`);
+      assert.equal(actual, esperado, 'texto completo de la fila del buscador');
+    });
+  });
+
+  test('Recauchutado (global): si el filtro deja fuera la cubierta elegida, Enter pide elegir cubierta y no envía la anterior', async () => {
+    const elegida = unaCubierta(env, 'S-010');
+    const otra = unaCubierta(env, 'S-001');
+    assert.ok(elegida && elegida.estado === 'almacenado');
+    assert.ok(otra && otra.estado === 'almacenado');
+    const abiertos = () => Number(env.sql(`select count(*) from public.recauchutados where neumatico_id = ${elegida.id}`));
+    assert.equal(abiertos(), 0);
+    await flujo(env, 'reca-filtro-limpia-seleccion', 'global', async p => {
+      await irA(p, 'stock');
+      await p.click('#view-stock [data-neu-tab="recauchutado"]');
+      await p.esperar(`!document.querySelector('#reca-lista .loading-state')`, { que: 'vista Recauchutado cargada' });
+      await p.click('#btn-reca-enviar');
+      await p.esperar(`document.querySelector('#modal-reca').classList.contains('show')`, { que: 'modal de envío' });
+      await p.click(`#reca-cubierta-lista .reca-cubierta-fila input[value="${elegida.id}"]`);
+      await p.esperar(`document.querySelector('#reca-cubierta').value === ${JSON.stringify(String(elegida.id))}`, { que: 'cubierta elegida' });
+      await poner(p, '#reca-cubierta-buscar', otra.numero_quema);
+      await p.esperar(`document.querySelector('#reca-cubierta-lista').textContent.includes('${otra.numero_quema}')`, { que: 'lista filtrada a la otra' });
+      await p.esperar(`!document.querySelector('#reca-cubierta-lista').textContent.includes('${elegida.numero_quema}')`, { que: 'elegida fuera de la lista' });
+      assert.equal(await p.eval(`document.querySelector('#reca-cubierta').value`), '', 'hidden de cubierta vacío tras filtrar');
+      assert.equal(await p.eval(`document.querySelector('#reca-cubierta-lista input:checked')`), null, 'ningún radio seleccionado');
+      await p.escribir('#reca-proveedor', 'Recauchutadora E2E');
+      await p.enter();
+      await p.esperar(`/Elegir el neumático/.test(document.querySelector('#reca-error').textContent)`, { que: 'error de cubierta no elegida' });
+      assert.equal(abiertos(), 0, 'no se creó proceso para la cubierta anterior');
+    });
+    assert.equal(abiertos(), 0);
+  });
+
   test('Stock (global): editar condición y datos, mover y eliminar (si nunca se usó) por la interfaz', async () => {
     const c = unaCubierta(env, 'OTRA-Q1');
     const mvd = sucId(env, 'Montevideo'), salto = sucId(env, 'Salto');
@@ -229,13 +362,16 @@ export function registrar(env) {
     const fotoUso = env.sql(`select json_agg(n) from public.neumaticos n where id = ${uso.id}`);
     await flujo(env, 'edicion-traslado-baja', 'global', async p => {
       await abrirStock(p, cubiertas(env, `n.cliente_id = ${DEMO}`).length);
+      // Una cubierta en un proceso de recauchutado abierto no ofrece Eliminar.
+      const enReca = unaCubierta(env, 'S-011');
+      assert.equal(await p.eval(`!!document.querySelector('[data-cubierta="${enReca.id}"] [data-action="cubiertaEliminar"]')`), false, 'cubierta en recauchutado no ofrece Eliminar');
       // Editar: la quema no se edita; condición Reparado y marca nueva
       await p.click(`[data-cubierta="${c.id}"] [data-action="cubiertaEditar"]`);
       await p.esperar(`document.querySelector('#modal-cubierta').classList.contains('show') && document.querySelector('#cb-quema').disabled`, { que: 'modal de edición' });
       assert.deepEqual(await p.eval(`[...document.querySelectorAll('#cb-condicion option')].map(o => o.textContent)`), ['Nuevo (actual)', 'Reparado', 'Recauchutado']);
       await poner(p, '#cb-marca', 'Marca Editada'); await elegir(p, '#cb-condicion', 'reparado');
       await p.click('#cb-guardar');
-      await toast(p, /Cubierta actualizada/);
+      await toast(p, /Neumático actualizado/);
       await p.esperar(`document.querySelector(\`[data-cubierta="${c.id}"] .badge\`).textContent.trim() === 'Reparado'`, { que: 'badge Reparado' });
       // Mover de Salto a Montevideo
       await p.click(`[data-cubierta="${c.id}"] [data-action="cubiertaMover"]`);
@@ -243,7 +379,7 @@ export function registrar(env) {
       assert.match(await texto(p, '#cubierta-mover-sub'), /OTRA-Q1 · ahora en Salto/);
       await elegir(p, '#cbm-sucursal', mvd);
       await p.click('#cbm-guardar');
-      await toast(p, /Cubierta movida/);
+      await toast(p, /Sucursal actualizada/);
       await p.esperar(`/Montevideo/.test(document.querySelector(\`[data-cubierta="${c.id}"] .stk-loc\`).textContent)`, { que: 'ubicación Montevideo' });
       // Una cubierta que tuvo uso no se elimina: mensaje claro y nada cambia
       await p.click(`[data-cubierta="${uso.id}"] [data-action="cubiertaEliminar"]`);
@@ -258,7 +394,7 @@ export function registrar(env) {
       await p.click(`[data-cubierta="${c.id}"] [data-action="cubiertaEliminar"]`);
       await p.esperar(`document.querySelector('#modal-confirm').classList.contains('show')`, { que: 'confirmación de eliminar' });
       await p.click('#confirm-ok');
-      await toast(p, /Cubierta eliminada/);
+      await toast(p, /Neumático eliminado/);
       await p.esperar(`!document.querySelector('[data-cubierta="${c.id}"]')`, { que: 'cubierta fuera de la lista' });
     }, { http: RECHAZO });
     // Estado intermedio verificado en la base por los eventos y la auditoría
@@ -273,30 +409,20 @@ export function registrar(env) {
     assert.equal(Number(env.sql(`select count(*) from public.neumaticos where lower(numero_quema) = 'otra-q1' and cliente_id = ${DEMO}`)), 0, 'la quema quedó libre');
   });
 
-  test('Stock (admin): agrega una cubierta a nombre de Otra Empresa SA eligiendo el cliente', async () => {
-    const otra = Number(env.sql(`select ${OTRA}`));
-    const suc = sucOtra(env);
-    const antes = cubiertas(env, `n.cliente_id = ${OTRA}`).length;
-    await flujo(env, 'alta-admin', 'admin', async p => {
+  test('Stock (admin): el equipo Neumet mira el stock pero el panel no ofrece alta ni acciones (docs/17 PR 9)', async () => {
+    const antes = foto(env);
+    await flujo(env, 'sin-alta-admin', 'admin', async p => {
       await abrirStock(p, cubiertas(env).length);
-      await p.click('#btn-cubierta-nueva');
-      await p.esperar(`document.querySelector('#modal-cubierta').classList.contains('show') && !!document.querySelector('#cb-cliente-wrap').offsetParent`, { que: 'modal con selector de cliente' });
-      await elegir(p, '#cb-cliente', otra);
-      const opts = await p.eval(`[...document.querySelectorAll('#cb-sucursal option')].map(o => o.textContent)`);
-      assert.ok(opts.includes(suc.nombre) && !opts.includes('Montevideo') && !opts.includes('Salto'), `solo las sucursales del cliente elegido: ${opts}`);
-      await poner(p, '#cb-quema', 'ADM-1'); await poner(p, '#cb-marca', 'Marca Admin');
-      await elegir(p, '#cb-sucursal', suc.id);
-      await p.click('#cb-guardar');
-      await toast(p, /Cubierta agregada/);
+      assert.equal(await p.eval(`!!document.querySelector('#btn-cubierta-nueva').offsetParent`), false, 'sin botón de alta');
+      assert.equal(await p.eval(`document.querySelectorAll('#stk-lista [data-action^="cubierta"]').length`), 0, 'sin acciones sobre las cubiertas');
+      assert.equal(await p.eval(`document.querySelectorAll('#tbody-stock button[data-sa]').length`), 0, 'sin editar ni eliminar lotes');
+      assert.equal(await p.eval(`!!document.querySelector('[data-action="openStockModal"]')`), false, 'sin alta de lotes');
     });
-    assert.equal(cubiertas(env, `n.cliente_id = ${OTRA}`).length, antes + 1);
-    const c = unaCubierta(env, 'ADM-1', OTRA);
-    assert.equal(c.ubicacion, suc.nombre);
-    assert.equal(env.sql(`select actor_rol from public.audit_log where entidad = 'eventos_neumatico' and accion = 'INSERT' and despues->>'neumatico_id' = '${c.id}'`), 'admin');
+    assert.equal(foto(env), antes, 'el panel no escribió nada');
   });
 
   // ---- Taller: montar una cubierta y devolver el neumático retirado al stock -------------------------------------
-  test('Taller (global): montar una cubierta del stock y devolver el neumático retirado al stock conserva quema, mediciones y eventos', async () => {
+  test('Taller (global): montar un neumático del stock y devolver el neumático retirado al stock conserva quema, mediciones y eventos', async () => {
     const veh = Number(env.sql(`select id from public.vehiculos where patente = 'DEMO004'`));
     const cub = unaCubierta(env, 'S-003');
     assert.equal(cub.condicion, 'nuevo');
@@ -307,22 +433,23 @@ export function registrar(env) {
     assert.ok(medAntes > 5);
     const montadosAntes = Number(env.sql(`select count(*) from public.neumaticos where vehiculo_id = ${veh} and estado = 'montado'`));
     const salto = sucId(env, 'Salto');
+    const dv = json(env, `select nombre, tipo_ruedas from public.vehiculos where id = ${veh}`)[0];
     await flujo(env, 'montar-cubierta', 'global', async p => {
       await abrirDetallePorMatricula(p, 'DEMO004');
       await seleccionarRueda(p, 5);
       await p.click('#vd-panel [data-action="neumatico-cambiar"]');
-      await p.esperar(`document.querySelector('#modal-cambio').classList.contains('show') && /P5/.test(document.querySelector('#cambio-actual').textContent)`, { que: 'modal de cambio de P5' });
+      await p.esperar(`document.querySelector('#modal-cambio').classList.contains('show') && document.querySelector('#cambio-actual').textContent.includes(${JSON.stringify('Neumático actual en ' + nombrePos(5, dv.tipo_ruedas))})`, { que: 'modal de cambio de la posición 5' });
       assert.equal(await p.eval(`document.querySelector('input[name="cambio-origen"][value="cubierta"]').checked`), true, 'la cubierta del stock es la opción por defecto');
       await p.eval(`document.querySelector('input[name="cambio-destino"][value="almacenado"]').click()`);
       await p.esperar(`!!document.querySelector('#cambio-retorno-wrap').offsetParent`, { que: 'sucursal donde queda en stock' });
       assert.equal(await p.eval(`!!document.querySelector('#cambio-quema-viejo-wrap').offsetParent`), false, 'el neumático retirado ya tiene quema');
-      assert.equal(await p.eval(`[...document.querySelectorAll('#cambio-cubierta option')].some(o => /S-003 · .* · Nuevo · Sin sucursal/.test(o.textContent))`), true);
-      assert.equal(await p.eval(`[...document.querySelectorAll('#cambio-cubierta option')].some(o => /MarcaAjena/.test(o.textContent))`), false, 'no ofrece cubiertas de otro cliente');
-      await elegir(p, '#cambio-cubierta', cub.id);
+      assert.equal(await p.eval(`[...document.querySelectorAll('#cambio-lista .mont-fila')].some(f => f.querySelector('.mont-quema').textContent === 'S-003' && /Nuevo · Sin sucursal/.test(f.textContent))`), true);
+      assert.equal(await p.eval(`[...document.querySelectorAll('#cambio-lista .mont-fila')].some(f => /MarcaAjena/.test(f.textContent))`), false, 'no ofrece cubiertas de otro cliente');
+      await p.eval(`document.querySelector('input[name="cambio-cubierta"][value="${cub.id}"]').click()`);
       await elegir(p, '#cambio-retorno-suc', salto);
-      await p.esperar(`/vuelve al stock, Salto/.test(document.querySelector('#cambio-resumen').textContent) && /cubierta S-003 del stock/.test(document.querySelector('#cambio-resumen').textContent)`, { que: 'resumen del cambio' });
+      await p.esperar(`/vuelve al stock, Salto/.test(document.querySelector('#cambio-resumen').textContent) && /neumático S-003 del stock/.test(document.querySelector('#cambio-resumen').textContent)`, { que: 'resumen del cambio' });
       await p.click('#cambio-confirmar');
-      await p.esperar(`/Cambio registrado en P5/.test(document.querySelector('#toast-msg').textContent) && !document.querySelector('#modal-cambio').classList.contains('show')`, { que: 'cambio registrado' });
+      await p.esperar(`document.querySelector('#toast-msg').textContent === ${JSON.stringify('Cambio registrado en ' + etiquetaCoche(dv.nombre) + ', ' + nombrePos(5, dv.tipo_ruedas) + ': el neumático nuevo ya figura montado')} && !document.querySelector('#modal-cambio').classList.contains('show')`, { que: 'cambio registrado' });
     });
     // La cubierta: misma fila, ocupa P5, Nuevo -> Usado, sin sucursal
     const m = json(env, `select id, idneumatico, numero_quema, vehiculo_id, posicion, estado, condicion, sucursal_id from public.neumaticos where id = ${cub.id}`)[0];
@@ -333,7 +460,7 @@ export function registrar(env) {
     assert.equal(med(), medAntes, 'las mediciones se conservan');
     assert.equal(Number(env.sql(`select count(*) from public.v_mediciones_neumatico where idneumatico = '${viejo.idneumatico}' and estado_montaje = 'almacenado'`)), medAntes, 'siguen en el historial por neumático');
     assert.equal(Number(env.sql(`select count(*) from public.v_estado_neumaticos where idneumatico = '${viejo.idneumatico}'`)), 0, 'ya no cuenta para el estado de la flota');
-    assert.equal(env.sql(`select estado from public.v_estado_neumaticos where idneumatico = '${cub.idneumatico}'`), 'sin_datos', 'la cubierta nueva no hereda mediciones del viejo');
+    assert.equal(env.sql(`select estado from public.v_estado_neumaticos where idneumatico = '${cub.idneumatico}'`), 'desconocido', 'la neumático nuevo no hereda mediciones del viejo');
     assert.equal(Number(env.sql(`select count(*) from public.neumaticos where vehiculo_id = ${veh} and estado = 'montado'`)), montadosAntes, 'el vehículo conserva sus neumáticos montados');
     const ev = json(env, `select tipo, vehiculo_id, sucursal_origen_id, sucursal_destino_id from public.eventos_neumatico where neumatico_id in (${cub.id}, ${viejo.id}) and created_at > now() - interval '5 minutes' order by id`);
     assert.deepEqual(ev.map(e => e.tipo), ['desmontaje', 'montaje']);
@@ -356,7 +483,7 @@ export function registrar(env) {
   test('Taller (global): dos montajes simultáneos de la misma cubierta: uno confirma y el otro falla sin duplicar stock', async () => {
     const cub = unaCubierta(env, 'S-004');
     const v1 = Number(env.sql(`select id from public.vehiculos where patente = 'DEMO007'`)), v2 = Number(env.sql(`select id from public.vehiculos where patente = 'DEMO008'`));
-    const base = { p_posicion: 1, p_destino_viejo: 'baja', p_motivo: 'Concurrencia E2E', p_cubierta_id: cub.id };
+    const base = { p_posicion: 1, p_destino_viejo: 'baja', p_motivo: null, p_motivo_codigo: 'desgaste', p_cubierta_id: cub.id };
     const nCub = Number(env.sql(`select count(*) from public.neumaticos where numero_quema = 'S-004' and cliente_id = ${DEMO}`));
     let r;
     await flujo(env, 'montaje-simultaneo', 'global', async p => {
@@ -380,7 +507,7 @@ export function registrar(env) {
     const malas = json(env, `select n.id from public.neumaticos n where n.vehiculo_id is null and (n.posicion is not null or n.estado <> 'almacenado' or n.auxilio
       or (n.sucursal_id is not null and not exists (select 1 from public.sucursales s where s.id = n.sucursal_id and s.cliente_id = n.cliente_id)))`);
     assert.deepEqual(malas, []);
-    assert.equal(Number(env.sql(`select count(*) from public.neumaticos where vehiculo_id is not null and condicion = 'nuevo'`)), 0, 'ninguna cubierta montada figura Nuevo');
+    assert.equal(Number(env.sql(`select count(*) from public.neumaticos where vehiculo_id is not null and condicion = 'nuevo'`)), 0, 'ningún neumático montada figura Nuevo');
     assert.equal(Number(env.sql(`select count(*) - count(distinct (cliente_id, lower(numero_quema))) from public.neumaticos where numero_quema is not null`)), 0);
   });
 }

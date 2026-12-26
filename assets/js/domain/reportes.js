@@ -1,10 +1,12 @@
 // Dominio: reportes exportables. Funciones PURAS (sin DOM, sin supabase) para testear con node:test.
-import { wearStatus, avgMm } from './desgaste.js';
+import { wearStatus, avgMm, huellaMinima } from './desgaste.js';
+import { estadoContable } from './auxilio.js';
 
 export const PAGE_SIZE = 1000;
 export const MAX_ROWS = 50000;
 export const BOM = '﻿';
-export const CSV_HEADER = ['fecha', 'vehiculo', 'patente', 'posicion', 'idneumatico', 'mm1', 'mm2', 'mm3', 'promedio', 'estado'];
+// `minimo` es la huella mínima (RN-01) y decide `estado`; `promedio` queda como dato informativo.
+export const CSV_HEADER = ['fecha', 'vehiculo', 'patente', 'posicion', 'idneumatico', 'mm1', 'mm2', 'mm3', 'minimo', 'promedio', 'estado'];
 
 // Texto que una hoja de cálculo interpretaría como fórmula: = + - @ tab CR (y LF, por prudencia).
 const FORMULA = /^[=+\-@\t\r\n]/;
@@ -39,9 +41,10 @@ export function rowAvg(r) {
 export function medicionesToCsvRows(rows) {
   return (rows || []).map(r => {
     const avg = rowAvg(r);
+    const min = huellaMinima(r);
     const v = r.vehiculos || {};
     return [iso(r.created_at), v.nombre ?? '', v.patente ?? '', num(r.posicion), r.idneumatico ?? '',
-      num(r.mm1), num(r.mm2), num(r.mm3), r2(avg), wearStatus(avg) ?? ''];
+      num(r.mm1), num(r.mm2), num(r.mm3), r2(min), r2(avg), wearStatus(min) ?? ''];
   });
 }
 
@@ -68,19 +71,24 @@ export function latestByTire(rows) {
 
 // Resumen de flota: conteos por estado (wearStatus) sobre la última medición de cada neumático.
 export function resumenFlota(rows) {
-  const total = { neumaticos: 0, ok: 0, bajo: 0, critico: 0, sinDatos: 0 };
+  const total = { neumaticos: 0, nuevo: 0, pocoDesgaste: 0, mayorDesgaste: 0, limite: 0, desconocido: 0 };
   const porVehiculo = new Map();
   const neumaticos = latestByTire(rows).map(r => {
     const avg = rowAvg(r);
+    const min = huellaMinima(r);
     return { vehiculo_id: r.vehiculo_id, nombre: r.vehiculos?.nombre ?? '', patente: r.vehiculos?.patente ?? '',
-      posicion: num(r.posicion), idneumatico: r.idneumatico ?? null, promedio: r2(avg),
-      estado: wearStatus(avg), created_at: r.created_at };
+      posicion: num(r.posicion), idneumatico: r.idneumatico ?? null, mm1: num(r.mm1), mm2: num(r.mm2), mm3: num(r.mm3),
+      minimo: r2(min), promedio: r2(avg), estado: r.estado ?? wearStatus(min), created_at: r.created_at };
   }).sort((a, b) => (a.nombre || '').localeCompare(b.nombre || '') || (a.posicion ?? 0) - (b.posicion ?? 0));
   neumaticos.forEach(n => {
-    const key = n.estado ?? 'sinDatos';
+    const key = estadoContable(n) ?? 'desconocido'; // el auxilio no cuenta como advertencia
+    const vehKey = key === 'poco_desgaste' ? 'pocoDesgaste'
+      : key === 'mayor_desgaste' ? 'mayorDesgaste'
+      : key === 'desgaste_limite' ? 'limite'
+      : key;
     let v = porVehiculo.get(n.vehiculo_id);
-    if (!v) porVehiculo.set(n.vehiculo_id, v = { vehiculo_id: n.vehiculo_id, nombre: n.nombre, patente: n.patente, neumaticos: 0, ok: 0, bajo: 0, critico: 0, sinDatos: 0 });
-    total.neumaticos++; total[key]++; v.neumaticos++; v[key]++;
+    if (!v) porVehiculo.set(n.vehiculo_id, v = { vehiculo_id: n.vehiculo_id, nombre: n.nombre, patente: n.patente, neumaticos: 0, nuevo: 0, pocoDesgaste: 0, mayorDesgaste: 0, limite: 0, desconocido: 0 });
+    total.neumaticos++; total[vehKey]++; v.neumaticos++; v[vehKey]++;
   });
   return { ...total, vehiculos: [...porVehiculo.values()], neumaticos };
 }
@@ -109,4 +117,14 @@ export async function fetchAll(fetchPage, { pageSize = PAGE_SIZE, max = MAX_ROWS
     if (rows.length >= max) return { rows: rows.slice(0, max), truncated: got.length === pageSize || rows.length > max, error: null };
     if (got.length < pageSize) return { rows, truncated: false, error: null };
   }
+}
+
+// Filas de v_estado_neumaticos (la fuente de Inicio) con la forma que espera resumenFlota: el reporte sin rango de
+// fechas cuenta los neumáticos montados hoy, con los umbrales de la empresa, no el historial de cada posición.
+export function filasDeEstado(rows) {
+  return (rows || []).map(r => ({
+    vehiculo_id: r.vehiculo_id, posicion: r.posicion, idneumatico: r.idneumatico, mm1: r.mm1, mm2: r.mm2, mm3: r.mm3,
+    promedio: r.promedio, estado: r.estado, created_at: r.ultima_medicion_at,
+    vehiculos: { nombre: r.vehiculo_nombre, patente: r.patente },
+  }));
 }

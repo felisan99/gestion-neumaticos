@@ -5,6 +5,7 @@ import { html, setHtml, joinHtml, safeCls } from '../core/html.js';
 import { showToast, userError, relDate } from '../core/ui.js';
 import { chipEstado, estadoVacio, estadoCarga, estadoError } from '../core/componentes.js';
 import { fmtNum, fmtMm } from '../domain/formato.js';
+import { ESTADOS } from '../domain/estado-desgaste.js';
 import { isClienteMode } from '../core/auth.js';
 import { registerView } from '../core/nav.js';
 import { registerActions } from '../core/actions.js';
@@ -31,7 +32,8 @@ function renderKpis(filtros) {
   const k = kpisFlota(estadoRows, resumen, filtros.clienteId);
   setHtml($('flota-kpis'), joinHtml([
     kpiCard(k.vehiculos, 'Vehículos activos'),
-    kpiCard(k.criticos, 'Neumáticos críticos', k.criticos > 0 ? 'alert' : ''),
+    kpiCard(k.limite, ESTADOS.limite.texto, k.limite > 0 ? 'alert' : ''),
+    kpiCard(k.mayor_desgaste, ESTADOS.mayor.texto),
     kpiCard(k.sin_medir, 'Neumáticos sin medir'),
     kpiCard(k.alertas, 'Alertas activas', k.alertas > 0 ? 'alert' : ''),
   ]));
@@ -45,13 +47,14 @@ function card(v, mostrarCliente) {
       ${chipEstado(v.semaforo)}</div>
     ${clienteNombre ? html`<div class="flota-cliente">${clienteNombre}</div>` : ''}
     <div class="dash-fleet-stats">
-      <span class="flota-n ${v.n_critico ? 'red' : ''}">${v.n_critico} crít.</span>
-      <span class="flota-n">${v.n_bajo} bajo</span>
-      <span class="flota-n">${v.n_ok} ok</span>
-      ${v.n_sin_datos ? html`<span class="flota-n">${v.n_sin_datos} sin datos</span>` : ''}
+      ${v.n_desgaste_limite ? html`<span class="flota-n red">${v.n_desgaste_limite} límite</span>` : ''}
+      ${v.n_mayor_desgaste ? html`<span class="flota-n">${v.n_mayor_desgaste} mayor</span>` : ''}
+      ${v.n_poco_desgaste ? html`<span class="flota-n">${v.n_poco_desgaste} poco</span>` : ''}
+      ${v.n_nuevo ? html`<span class="flota-n">${v.n_nuevo} ${ESTADOS.bueno.texto.toLowerCase()}</span>` : ''}
+      ${v.n_desconocido ? html`<span class="flota-n">${v.n_desconocido} ${ESTADOS.sinDatos.texto.toLowerCase()}</span>` : ''}
     </div>
     <div class="flota-meta">
-      ${v.min_mm === null ? 'Sin mediciones' : html`Más gastado: ${nombrePosicion(v.peor_posicion).toLowerCase()}, ${fmtMm(v.min_mm)}`}
+      ${v.min_mm === null ? `${ESTADOS.sinDatos.texto} de medición` : html`Más gastado: ${nombrePosicion(v.peor_posicion).toLowerCase()}, ${fmtMm(v.min_mm)}`}
       ${v.n_sin_medir ? html` · ${v.n_sin_medir} sin medir` : ''}${v.n_irregular ? html` · ${v.n_irregular} con desgaste irregular` : ''}
       <br>Última medición: ${v.ultima_medicion_at ? relDate(v.ultima_medicion_at) : 'nunca'}
     </div>
@@ -103,7 +106,7 @@ export async function load() {
     filtrando ? fetchAll((from, to) => db.from('v_alertas').select('*').order('vehiculo_id').order('posicion').order('tipo').range(from, to),
       { pageSize: PAGE_SIZE, max: MAX_FILAS }) : Promise.resolve({ rows: [], error: null }),
   ]);
-  if (est.error || res.error || al.error) { showToast(userError(est.error || res.error || al.error), true); setHtml($('flota-grid'), estadoError('', 'loadFlota')); return; }
+  if (est.error || res.error || al.error) { console.error(est.error || res.error || al.error); setHtml($('flota-grid'), estadoError('', 'loadFlota')); return; }
   estadoRows = filtrando ? filtrarFilas(est.rows) : est.rows;
   resumen = res.data || [];
   if (filtrando) {

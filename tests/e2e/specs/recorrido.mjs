@@ -5,12 +5,14 @@ import assert from 'node:assert/strict';
 import { flujo, irA, dormir, texto } from '../lib/flujo.mjs';
 import { json, ALCANCE } from '../lib/verdad.mjs';
 
-const CLIENTE = ['inicio', 'vehiculos', 'alertas', 'stock', 'reportes'];
-// Recauchutado: admin y perfil global (el de sucursal no gestiona stock).
-const GLOBAL = ['inicio', 'vehiculos', 'alertas', 'stock', 'recauchutado', 'reportes'];  // Dispositivos es solo de administración
+const CLIENTE = ['inicio', 'trabajos', 'vehiculos', 'stock', 'alertas', 'reportes'];
+// Neumáticos (Stock | Recauchutado) es una sola entrada de menú; la pestaña Recauchutado la ven admin y perfil global.
+const GLOBAL = CLIENTE;  // Dispositivos es solo de administración
+// Empresa (F10 PR 4): solo el administrador de empresa (cliente sin sucursal); el equipo Neumet no la ve.
+const EMPRESA = ['empresa-usuarios', 'empresa-umbrales'];
 const VISTAS = {
-  admin: ['inicio', 'vehiculos', 'alertas', 'stock', 'recauchutado', 'reportes', 'dispositivos', 'flota', 'mediciones', 'clientes', 'balance'],
-  global: [...GLOBAL, 'sucursales'], salto: CLIENTE, montevideo: CLIENTE, otra: [...GLOBAL, 'sucursales']
+  admin: ['inicio', 'vehiculos', 'stock', 'alertas', 'reportes', 'dispositivos', 'flota', 'mediciones', 'clientes', 'balance', 'uso'],
+  global: [...GLOBAL, 'sucursales', ...EMPRESA], salto: CLIENTE, montevideo: CLIENTE, otra: [...GLOBAL, 'sucursales', ...EMPRESA]
 };
 
 // Intercepta las descargas y ventanas de impresión del panel para poder leer el CSV generado.
@@ -33,6 +35,17 @@ export function registrar(env) {
           await dormir(500); // deja terminar las consultas de la vista
           assert.equal(await p.eval(`document.querySelectorAll('.nav-item.active').length`), 1);
           assert.doesNotMatch(await texto(p, `#view-${v}`), /Error de conexión|No se pudo cargar|Algo salió mal/i, `vista ${v}`);
+        }
+        // Pestaña Recauchutado de Neumáticos: la ven admin y perfil global, no el de sucursal.
+        await irA(p, 'stock');
+        const reca = await p.eval(`!!document.querySelector('#view-stock [data-neu-tab="recauchutado"]').offsetParent`);
+        assert.equal(reca, ['admin', 'global', 'otra'].includes(rol), `pestaña Recauchutado visible para ${rol}`);
+        if (reca) {
+          await p.click('#view-stock [data-neu-tab="recauchutado"]');
+          await p.esperar(`document.querySelector('#view-recauchutado').classList.contains('active')`, { que: 'pestaña Recauchutado' });
+          await dormir(500);
+          assert.equal(await p.eval(`document.querySelector('.nav-item.active').dataset.view`), 'stock', 'el menú sigue en Neumáticos');
+          assert.doesNotMatch(await texto(p, '#view-recauchutado'), /Error de conexión|No se pudo cargar|Algo salió mal/i);
         }
         if (rol !== 'admin') {
           // El cliente no ve controles de administración.
@@ -64,11 +77,11 @@ export function registrar(env) {
 
   test('Mediciones / Flota / Clientes / Ficha (admin): muestran los datos de la base', async () => {
     const nVeh = Number(env.sql(`select count(*) from public.vehiculos where activo`));
-    const nCri = Number(env.sql(`select count(*) from public.v_estado_neumaticos where estado = 'critico'`));
+    const nLim = Number(env.sql(`select count(*) from public.v_estado_neumaticos where estado = 'desgaste_limite'`));
     await flujo(env, 'vistas-admin', 'admin', async p => {
       await irA(p, 'flota');
       await p.esperar(`/${nVeh}\\s*Vehículos activos/.test(document.querySelector('#view-flota').innerText.replace(/\\n+/g, ' '))`, { que: `Flota con ${nVeh} vehículos` });
-      assert.match((await texto(p, '#view-flota')), new RegExp(`${nCri} Neumáticos críticos`));
+      assert.match((await texto(p, '#view-flota')), new RegExp(`${nLim} Desgaste límite`));
       await irA(p, 'clientes');
       await p.esperar(`document.querySelectorAll('#view-clientes tbody tr').length === 2`, { que: '2 clientes' });
       const t = await texto(p, '#view-clientes');
@@ -102,12 +115,12 @@ export function registrar(env) {
       assert.deepEqual(await p.eval(marcas()), lotes.map(l => l.marca));
       assert.match(await texto(p, '#tbody-stock'), new RegExp(`0 / ${lotes[0].cantidad} ud\\.`));
       assert.equal(await p.eval(`document.querySelectorAll('#tbody-stock button[data-sa]').length`), 0, 'el cliente no edita ni elimina lotes');
-      assert.equal(await p.eval(`!!document.querySelector('#stock-lotes [data-action="openStockModal"]').offsetParent`), false, 'el cliente no agrega lotes');
+      assert.equal(await p.eval(`!!document.querySelector('[data-action="openStockModal"]')`), false, 'nadie agrega lotes desde el panel (legado, solo lectura)');
       await p.esperar(`document.querySelectorAll('#stk-lista .stk-fila').length > 0`, { que: 'cubiertas del cliente' });
     });
     await flujo(env, 'stock-seccional', 'salto', async p => {
       await irA(p, 'stock');
-      await p.esperar(`/Sin cubiertas en stock/.test(document.querySelector('#stk-lista').innerText)`, { que: 'sin cubiertas para la sucursal' });
+      await p.esperar(`/Sin neumáticos en stock/.test(document.querySelector('#stk-lista').innerText)`, { que: 'sin neumáticos para la sucursal' });
       assert.equal(await p.eval(`!!document.querySelector('#stock-lotes').offsetParent`), false, 'la sucursal no ve lotes de stock');
       assert.equal(await p.eval(`document.querySelectorAll('#stk-lista .stk-fila').length`), 0);
     });

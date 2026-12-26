@@ -45,7 +45,7 @@ insert into _m values
   (1,1,3,1,5,5,5,null,null),
   -- V1 pos4: 4.99 (crítico)
   (1,1,4,1,4.99,4.99,4.99,null,null),
-  -- V1 pos5: dif exacta 2.0 (NO irregular); dos filas idénticas misma fecha => tasa null
+  -- V1 pos5: dif exacta 2.0 (irregular: la base es >=, D7); dos filas idénticas misma fecha => tasa null
   (1,1,5,2,10,8,9,null,null),(1,1,5,2,10,8,9,null,null),
   -- V1 pos6: dif 2.1 (irregular)
   (1,1,6,1,10.1,8,9,null,null),
@@ -81,4 +81,6 @@ insert into public.eventos_neumatico (cliente_id, vehiculo_id, neumatico_id, idn
   (2, 3, (select id from public.neumaticos where idneumatico='T-3-1'), 'T-3-1', 'montaje', 500, 400.00, now() - interval '2880 hours');
 
 insert into public.gastos (nombre, monto) values ('secreto', 100);
+-- Los vehículos de arriba llevan id explícito: la secuencia queda atrás y un alta real (api_guardar_montaje) chocaría.
+select setval(pg_get_serial_sequence('public.vehiculos', 'id'), 1000);
 commit;

@@ -6,6 +6,7 @@ import { registerView } from '../core/nav.js';
 import { ACTIONS } from '../core/actions.js';
 import { renderBalanceChart } from './balance-chart.js';
 import { fmtNum } from '../domain/formato.js';
+import { unirPrecios, precioDeEntrada, mensajeErrorPrecio } from '../domain/balance.js';
 
 let gastos=[], gastoModalMode='create', gastoActiveId=null;
 let balanceClients=[];
@@ -14,12 +15,15 @@ const fmt=n=>new Intl.NumberFormat('es-AR',{style:'currency',currency:'ARS',mini
 
 export async function loadBalance(){
   
-  const [{data:cData},{data:gData}]=await Promise.all([
-    db.from('clientes').select('id,nombre,precio_mensual,created_at').order('nombre'),
+  // El precio mensual no se pide a `clientes` (C2 lo oculta a authenticated): llega por la RPC solo del equipo Neumet.
+  const [{data:cData},{data:pData,error:pErr},{data:gData}]=await Promise.all([
+    db.from('clientes').select('id,nombre,created_at').order('nombre'),
+    db.rpc('cliente_precios_mensuales'),
     db.from('gastos').select('*').order('created_at',{ascending:false})
   ]);
+  if(pErr){ setStatus(false); showToast(mensajeErrorPrecio(pErr,'cargar'),true); return; }
   setStatus(true);
-  balanceClients=cData||[];
+  balanceClients=unirPrecios(cData,pData);
   gastos=gData||[];
   renderBalance();
 }
@@ -52,14 +56,14 @@ function renderBalance(){
   // Tabla ingresos
   const tbody1=document.getElementById('tbody-ingresos');
   if(!balanceClients.length){
-    setHtml(tbody1, html`<tr><td colspan="3" style="text-align:center;padding:24px;color:var(--text-tertiary);font-size:13px">Sin clientes</td></tr>`);
+    setHtml(tbody1, html`<tr><td colspan="3" style="text-align:center;padding:24px;color:var(--text-tertiary);font-size:var(--t-texto)">Sin clientes</td></tr>`);
   } else {
     setHtml(tbody1, joinHtml(balanceClients.map(c=>html`
       <tr>
-        <td style="font-weight:500">${c.nombre}</td>
+        <td style="font-weight:400">${c.nombre}</td>
         <td style="text-align:right">
           <div style="display:flex;align-items:center;gap:6px;justify-content:flex-end">
-            <span style="font-size:12px;color:var(--text-tertiary)">$</span>
+            <span style="font-size:var(--t-nota);color:var(--text-tertiary)">$</span>
             <input class="precio-input" type="number" min="0" step="1"
               value="${parseFloat(c.precio_mensual||0).toFixed(0)}"
               data-cid="${c.id}"
@@ -68,7 +72,7 @@ function renderBalance(){
           </div>
         </td>
         <td>
-          <span style="font-size:11px;font-weight:600;color:${parseFloat(c.precio_mensual||0)>0?'var(--success)':'var(--text-tertiary)'}">${parseFloat(c.precio_mensual||0)>0?'●':'○'}</span>
+          <span style="font-size:var(--t-nota);font-weight:700;color:${parseFloat(c.precio_mensual||0)>0?'var(--success)':'var(--text-tertiary)'}">${parseFloat(c.precio_mensual||0)>0?'●':'○'}</span>
         </td>
       </tr>`)));
   }
@@ -76,19 +80,19 @@ function renderBalance(){
   // Tabla gastos
   const tbody2=document.getElementById('tbody-gastos');
   if(!gastos.length){
-    setHtml(tbody2, html`<tr><td colspan="4" style="text-align:center;padding:24px;color:var(--text-tertiary);font-size:13px">Sin gastos registrados</td></tr>`);
+    setHtml(tbody2, html`<tr><td colspan="4" style="text-align:center;padding:24px;color:var(--text-tertiary);font-size:var(--t-texto)">Sin gastos registrados</td></tr>`);
   } else {
     setHtml(tbody2, joinHtml(gastos.map(g=>{
       const opacidad=(!g.activo||!g.recurrente)?'opacity:0.45':'';
       return html`<tr style="${opacidad}">
         <td>
-          <div style="font-weight:500;font-size:13px">${g.nombre}</div>
-          ${g.notas?html`<div style="font-size:11px;color:var(--text-secondary);margin-top:2px">${g.notas}</div>`:''}
-          ${!g.recurrente?html`<span style="font-size:10px;color:var(--text-secondary)">(único)</span>`:''}
-          ${!g.activo?html`<span style="font-size:10px;color:var(--danger)"> · inactivo</span>`:''}
+          <div style="font-weight:400;font-size:var(--t-texto)">${g.nombre}</div>
+          ${g.notas?html`<div style="font-size:var(--t-nota);color:var(--text-secondary);margin-top:2px">${g.notas}</div>`:''}
+          ${!g.recurrente?html`<span style="font-size:var(--t-nota);color:var(--text-secondary)">(único)</span>`:''}
+          ${!g.activo?html`<span style="font-size:var(--t-nota);color:var(--danger)"> · inactivo</span>`:''}
         </td>
         <td><span class="cat-pill cat-${safeCls(g.categoria)}">${g.categoria}</span></td>
-        <td style="text-align:right;font-family:var(--font-mono);font-size:13px;font-weight:600;color:${g.activo&&g.recurrente?'var(--danger)':'var(--text-tertiary)'}">${fmt(g.monto)}</td>
+        <td style="text-align:right;font-family:var(--font);font-size:var(--t-texto);font-weight:700;color:${g.activo&&g.recurrente?'var(--danger)':'var(--text-tertiary)'}">${fmt(g.monto)}</td>
         <td><div class="actions">
           <button class="icon-btn" data-ga="edit" data-gid="${g.id}" title="Editar">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
@@ -112,11 +116,11 @@ function renderBalance(){
 }
 
 ACTIONS.updatePrecio=async function(clienteId,val){
-  const precio=Math.max(0,parseFloat(val)||0);
-  const {error}=await db.from('clientes').update({precio_mensual:precio}).eq('id',clienteId);
-  if(error){ showToast('Error al guardar precio',true); return; }
+  const precio=precioDeEntrada(val);
+  const {data,error}=await db.rpc('cliente_precio_mensual_fijar',{p_cliente_id:clienteId,p_precio:precio});
+  if(error){ showToast(mensajeErrorPrecio(error),true); renderBalance(); return; } // renderBalance devuelve el campo al valor vigente
   const c=balanceClients.find(c=>c.id===clienteId);
-  if(c) c.precio_mensual=precio;
+  if(c) c.precio_mensual=Number(data); // la base devuelve el valor ya redondeado a 2 decimales
   renderBalance();
   showToast('Precio actualizado');
 };
@@ -191,5 +195,5 @@ async function removeGasto(id){
 
 ACTIONS.loadBalance=loadBalance;
 export const load=loadBalance;
-registerView('balance','Balance',loadBalance);
+registerView('balance','Balance',loadBalance,{soloAdmin:true});
 export function init(){}

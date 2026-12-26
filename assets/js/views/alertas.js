@@ -1,73 +1,112 @@
 // Centro de alertas: la alerta única «Neumático crítico» (v_alertas) con acciones (reconocer, silenciar, resolver, ver
-// vehículo) y, para el cliente global, el nivel crítico editable. La RLS limita lo visible por rol; las transiciones
-// van por RPC (alerta_reconocer, alerta_silenciar, alerta_resolver, alerta_configurar) que autorizan en la base.
+// vehículo). La RLS limita lo visible por rol; las transiciones van por RPC (alerta_reconocer, alerta_silenciar,
+// alerta_resolver) que autorizan en la base. El nivel crítico ya no se edita aquí: vive solo en Empresa > Umbrales.
+import { tipoLayout } from '../domain/distribucion.js';
 import { db } from '../core/supabase.js';
 import { html, setHtml, joinHtml } from '../core/html.js';
 import { showToast, userError, relDate } from '../core/ui.js';
 import { chip, estadoVacio, estadoCarga, estadoError, filaEstado, miniVehiculo } from '../core/componentes.js';
-import { fmtNum, fmtFecha, plural } from '../domain/formato.js';
-import { isClienteMode, currentRol, currentSucursalId } from '../core/auth.js';
-import { registerView, reloadActiveView } from '../core/nav.js';
-import { registerActions } from '../core/actions.js';
+import { fmtNum, fmtFecha, fmtFechaHora, plural, comaDecimal } from '../domain/formato.js';
+import { isClienteMode, esAdmin, esAdminEmpresa } from '../core/auth.js';
+import { registerView, reloadActiveView, switchView } from '../core/nav.js';
+import { registerActions, runAction } from '../core/actions.js';
+import { menuMas } from '../core/menu-mas.js';
 import { fetchAll, PAGE_SIZE } from '../domain/reportes.js';
-import { contextoListo, filtrarFilas, filtrarConsulta } from '../core/seccional.js';
-import { ordenarAlertas, filtrarAlertas } from '../domain/flota.js';
+import { contextoListo, filtrarFilas, filtrarConsulta, hayFiltroSeccional, sucursalSeleccionada, nombreSucursal } from '../core/seccional.js';
+import { enSucursal, AYUDA_TODAS_SUCURSALES } from '../domain/seccional.js';
+import { filtrarAlertas } from '../domain/flota.js';
 import {
   estadoAlerta, etiquetaEstadoAlerta, contarPorEstadoAlerta, filtrarPorEstadoAlerta, hastaSilencio, validarNota,
-  validarUmbralCritico, validarHisteresis, traducirErrorAlerta, DIAS_SILENCIO,
+  traducirErrorAlerta, DIAS_SILENCIO, CHIP_ESTADO_ALERTA, presentacionAlerta, detalleAlerta, tiempoRelativo,
+  esParaCambiar, filtrarPorProblema, ordenarParaAtender,
 } from '../domain/alertas.js';
 import { etiquetaCoche } from '../domain/coche.js';
 import { nombrePosicion, modeloMini, agruparPorVehiculo } from '../domain/posicion.js';
 
 const $ = id => document.getElementById(id);
 const MAX_FILAS = 10000;
-const ESTADO_CHIP = { abierta: ['red', '✕'], reconocida: ['orange', '✓'], silenciada: ['gray', '–'] };
-const chipEstado = e => chip(ESTADO_CHIP[e][0], etiquetaEstadoAlerta(e), ESTADO_CHIP[e][1]);
+const POR_TANDA = 100;
+let visibles = POR_TANDA;
+const chipEstado = e => chip(CHIP_ESTADO_ALERTA[e][0], etiquetaEstadoAlerta(e), CHIP_ESTADO_ALERTA[e][1]);
+// Un solo filtro por estado, con chips de una sola elección. Arranca en «Abiertas»: es lo que hay que atender.
+let estadoSel = 'abierta';
+const ETIQUETA_FILTRO = { '': 'Todas', abierta: 'Abiertas', reconocida: 'Reconocidas', silenciada: 'Silenciadas' };
 let alertas = [];
 let clientes = [];
 let tipos = new Map(); // tipo_ruedas por vehículo (chasis y nombre de la posición)
 let porVeh = new Map(); // v_estado_neumaticos por vehículo: colores del mini vehículo (sin datos si no cargó)
-let umbrales = null; // fila de clientes del perfil global (nivel crítico editable)
 let pendiente = null; // alerta que se está resolviendo
 let ocupado = false;
 
 function filtros() {
   return {
-    estado: $('alert-estado').value,
+    estado: estadoSel,
+    tipo: $('alert-tipo')?.value || '',
     clienteId: isClienteMode() ? '' : ($('alert-cliente')?.value || ''),
   };
 }
 
-// Posición de la alerta: mini vehículo con la rueda resaltada y su nombre en texto; «—» si la alerta es del vehículo.
-function celdaPosicion(a) {
-  if (a.posicion === null || a.posicion === undefined) return '—';
-  return html`<div class="pos-mini">${miniVehiculo(modeloMini(porVeh.get(a.vehiculo_id), { destacadas: [a.posicion], tipo: tipos.get(a.vehiculo_id) }))}<span>${nombrePosicion(a.posicion, tipos.get(a.vehiculo_id))}</span></div>`;
+// Vehículo y posición en una celda de dos líneas: el mini vehículo con la rueda resaltada a la izquierda; a la derecha, el
+// vehículo (enlace a su ficha) con su matrícula y, debajo, el nombre de la posición. Una alerta del vehículo entero no
+// lleva mini ni posición.
+function celdaVehiculo(a, cli, repetido, delGrupo) {
+  const conRueda = a.posicion !== null && a.posicion !== undefined;
+  const mini = conRueda ? miniVehiculo(modeloMini(porVeh.get(a.vehiculo_id), { destacadas: [a.posicion], tipo: tipos.get(a.vehiculo_id) })) : '';
+  return html`<div class="pos-mini alert-vp ${repetido ? 'alert-mismo' : ''}">${mini}<div>
+    <button type="button" class="alert-veh" data-action="verVehiculo" data-args="${JSON.stringify(argPosicion(a))}">${etiquetaCoche(a.vehiculo_nombre)}</button>${a.patente ? html` <span class="dash-fleet-pat">${a.patente}</span>` : ''}
+    ${conRueda ? html`<div class="alert-pos">${nombrePosicion(a.posicion, tipos.get(a.vehiculo_id))}</div>` : ''}${cli ? html`<div class="flota-cliente">${cli}</div>` : ''}${delGrupo > 1 ? html`<div class="alert-grupo">${plural(delGrupo, 'alerta')}</div>` : ''}
+  </div></div>`;
 }
 
-function acciones(a, estado) {
-  const arg = JSON.stringify(a.posicion === null || a.posicion === undefined ? [a.vehiculo_id] : [a.vehiculo_id, a.posicion]);
-  const id = JSON.stringify([a.alerta_id]);
-  const gestion = a.alerta_id === null || a.alerta_id === undefined ? '' : html`
-    ${a.estado === 'reconocida' ? '' : html`<button class="btn ghost" data-action="alertasReconocer" data-args="${id}">Reconocer</button>`}
-    ${estado === 'silenciada'
-      ? html`<button class="btn ghost" data-action="alertasQuitarSilencio" data-args="${id}">Quitar silencio</button>`
-      : html`<button class="btn ghost" data-action="alertasSilenciar" data-args="${id}">Silenciar ${DIAS_SILENCIO} días</button>`}
-    <button class="btn ghost" data-action="alertasResolver" data-args="${id}">Resolver</button>`;
-  return html`<div class="alert-acciones"><button class="btn ghost" data-action="verVehiculo" data-args="${arg}">Ver vehículo</button>${gestion}</div>`;
+// Argumentos de verVehiculo: el vehículo y, si la alerta es de una rueda, su posición.
+const argPosicion = a => (a.posicion === null || a.posicion === undefined ? [a.vehiculo_id] : [a.vehiculo_id, a.posicion]);
+
+// El equipo Neumet no opera dentro de una empresa (docs/17 P1), y una alerta sin id no tiene sobre qué actuar.
+const puedeGestionar = a => !esAdmin() && a.alerta_id !== null && a.alerta_id !== undefined;
+
+// Una sola acción visible por fila: Reconocer, y solo si la alerta está abierta (una silenciada no se reconoce). Silenciar,
+// resolver y ver el vehículo van en «Más», que solo ofrece lo que el rol puede hacer.
+function menuAcciones(a, estado) {
+  const items = [];
+  if (puedeGestionar(a)) {
+    items.push(estado === 'silenciada'
+      ? { label: 'Quitar silencio', action: 'alertasQuitarSilencio', args: [a.alerta_id] }
+      : { label: `Silenciar ${DIAS_SILENCIO} días`, action: 'alertasSilenciar', args: [a.alerta_id] },
+    { label: 'Resolver', action: 'alertasResolver', args: [a.alerta_id] });
+  }
+  items.push({ label: 'Ver vehículo', action: 'verVehiculo', args: argPosicion(a) });
+  return menuMas({ etiqueta: `Más acciones de la alerta de ${etiquetaCoche(a.vehiculo_nombre)}`, items });
 }
 
-function fila(a, mostrarCliente) {
+function fila(a, mostrarCliente, repetido, delGrupo) {
   const cli = mostrarCliente ? (clientes.find(c => String(c.cliente_id) === String(a.cliente_id)) || {}).nombre : '';
   const estado = estadoAlerta(a);
-  const silencio = estado === 'silenciada' ? html`<div class="flota-cliente">Hasta ${fmtFecha(a.silenciada_hasta)}</div>` : '';
-  return html`<tr data-severidad="${a.severidad}" data-tipo="${a.tipo}" data-estado="${estado}">
-    <td data-label="Estado">${chipEstado(estado)}${silencio}</td>
-    <td data-label="Mensaje">${a.mensaje}</td>
-    <td data-label="Vehículo">${etiquetaCoche(a.vehiculo_nombre)}${a.patente ? html` <span class="dash-fleet-pat">${a.patente}</span>` : ''}${cli ? html`<div class="flota-cliente">${cli}</div>` : ''}</td>
-    <td data-label="Posición">${celdaPosicion(a)}</td>
-    <td data-label="Última medición">${a.ultima_medicion_at ? relDate(a.ultima_medicion_at) : 'nunca'}</td>
-    <td data-label="Acciones">${acciones(a, estado)}</td>
+  // El tipo lo pinta presentacionAlerta: rojo solo para el límite y siempre con texto y símbolo (docs/14). El umbral no se
+  // repite aquí: va una vez, en el párrafo de ayuda de la tabla.
+  const tipo = presentacionAlerta(a);
+  const dato = comaDecimal(detalleAlerta(a));
+  // El estado solo se muestra cuando la alerta no está abierta: la abierta es el caso normal y no necesita rótulo.
+  const estadoHtml = estado === 'abierta' ? '' : html`<div class="alerta-estado">${chipEstado(estado)}${estado === 'silenciada' ? html`<div class="flota-cliente">Hasta ${fmtFecha(a.silenciada_hasta)}</div>` : ''}</div>`;
+  const reconocer = puedeGestionar(a) && estado === 'abierta'
+    ? html`<button type="button" class="btn ghost stk-btn" data-action="alertasReconocer" data-args="${JSON.stringify([a.alerta_id])}">Reconocer</button>`
+    : '';
+  return html`<tr class="${repetido ? 'alert-sigue' : ''}" data-severidad="${a.severidad}" data-tipo="${a.tipo}" data-estado="${estado}" data-vehiculo="${a.vehiculo_id}" data-posicion="${a.posicion ?? ''}">
+    <td data-label="Vehículo y posición">${celdaVehiculo(a, cli, repetido, delGrupo)}</td>
+    <td data-label="Problema"><span class="alerta-tipo">${chip(tipo.color, tipo.etiqueta, tipo.simbolo)}</span>${dato ? html` <span class="alerta-dato">${dato}</span>` : ''}${estadoHtml}</td>
+    <td data-label="Abierta hace" title="${fmtFechaHora(a.abierta_at)}">${tiempoRelativo(a.abierta_at)}</td>
+    <td data-label="Reconocer">${reconocer}</td>
+    <td data-label="Más">${menuAcciones(a, estado)}</td>
   </tr>`;
+}
+
+// La fila entera abre la ficha de su vehículo, con la rueda de la alerta preseleccionada. El oyente va en el tbody y no con
+// data-action en el <tr>: capturaría también los clics de «Más». Los botones, enlaces, el menú «Más» y los campos hacen lo suyo.
+function abrirFila(e) {
+  if (e.target.closest('button, a, [data-menu-mas], input')) return;
+  const tr = e.target.closest('tr[data-vehiculo]');
+  if (!tr) return;
+  const pos = tr.dataset.posicion;
+  runAction('verVehiculo', pos ? [Number(tr.dataset.vehiculo), Number(pos)] : [Number(tr.dataset.vehiculo)]);
 }
 
 export function render() {
@@ -75,15 +114,50 @@ export function render() {
   // Los chips cuentan con el filtro de cliente aplicado, pero sin el de estado.
   const base = filtrarAlertas(alertas, { clienteId: f.clienteId });
   const c = contarPorEstadoAlerta(base);
-  setHtml($('alert-chips'), joinHtml(['abierta', 'reconocida', 'silenciada'].map(e => html`<button type="button" class="alert-chip ${e === f.estado ? 'active' : ''}" data-action="alertasEstado" data-args="${JSON.stringify([e])}">${chipEstado(e)} ${fmtNum(c[e])}</button>`)));
-  const lista = ordenarAlertas(filtrarPorEstadoAlerta(base, f.estado));
+  // «Todas» sigue disponible; cuenta con el filtro de cliente, como los demás chips.
+  setHtml($('alert-chips'), joinHtml(['', 'abierta', 'reconocida', 'silenciada'].map(e => {
+    const on = e === f.estado;
+    const n = e ? c[e] : base.length;
+    // Un cero no informa nada: el filtro queda disponible sin la cifra.
+    return html`<button type="button" class="alert-chip ${on ? 'active' : ''}" aria-pressed="${String(on)}" data-action="alertasEstado" data-args="${JSON.stringify([e])}">${ETIQUETA_FILTRO[e]}${n ? ` ${fmtNum(n)}` : ''}</button>`;
+  })));
+  const delEstado = filtrarPorEstadoAlerta(base, f.estado);
+  pintarTipos(delEstado, f.tipo);
+  const orden = $('alert-orden').value;
+  const lista = ordenarParaAtender(filtrarPorProblema(delEstado, f.tipo), orden);
   $('alert-count').textContent = plural(lista.length, 'alerta');
+  const porVehiculo = new Map();
+  lista.forEach(a => porVehiculo.set(a.vehiculo_id, (porVehiculo.get(a.vehiculo_id) || 0) + 1));
+  const agrupado = orden === 'vehiculo';
+  const aLaVista = lista.slice(0, visibles);
+  const resto = lista.length - aLaVista.length;
+  $('alert-mas').hidden = resto <= 0;
+  $('alert-mas').textContent = resto > 0 ? `Ver ${fmtNum(Math.min(resto, POR_TANDA))} más (quedan ${fmtNum(resto)})` : '';
   const mostrarCliente = !isClienteMode() && !f.clienteId;
   setHtml($('alert-tbody'), lista.length
-    ? joinHtml(lista.map(a => fila(a, mostrarCliente)))
-    : filaEstado(6, alertas.length
+    ? joinHtml(aLaVista.map((a, i) => {
+      const repetido = agrupado && i > 0 && aLaVista[i - 1].vehiculo_id === a.vehiculo_id;
+      return fila(a, mostrarCliente, repetido, agrupado && !repetido ? porVehiculo.get(a.vehiculo_id) : 0);
+    }))
+    : filaEstado(5, alertas.length
       ? estadoVacio('Ninguna alerta coincide con el filtro')
-      : estadoVacio('Sin alertas críticas abiertas')));
+      : hayFiltroSeccional() ? estadoVacio(enSucursal('Sin alertas de desgaste límite abiertas', nombreSucursal(sucursalSeleccionada())), AYUDA_TODAS_SUCURSALES)
+      : estadoVacio('Sin alertas de desgaste límite abiertas')));
+}
+
+// Filtro por problema, con la cantidad de cada uno dentro del estado elegido. El elegido no desaparece al quedar en cero.
+function pintarTipos(lista, elegido) {
+  const n = new Map();
+  lista.forEach(a => n.set(a.tipo, (n.get(a.tipo) || 0) + 1));
+  const cambiar = lista.filter(esParaCambiar).length;
+  if (elegido && !elegido.startsWith('sev:') && !n.has(elegido)) n.set(elegido, 0);
+  const etiqueta = t => presentacionAlerta({ tipo: t }).etiqueta;
+  const tipos = [...n.keys()].sort((x, y) => (x === 'limite' ? -1 : y === 'limite' ? 1 : etiqueta(x).localeCompare(etiqueta(y), 'es')));
+  setHtml($('alert-tipo'), joinHtml([html`<option value="">Todos los problemas</option>`,
+    html`<option value="sev:cambiar">Para cambiar (${fmtNum(cambiar)})</option>`,
+    html`<option value="sev:revisar">Para revisar (${fmtNum(lista.length - cambiar)})</option>`,
+    ...tipos.map(t => html`<option value="${t}">${etiqueta(t)} (${fmtNum(n.get(t))})</option>`)]));
+  $('alert-tipo').value = elegido;
 }
 
 function fillFiltros() {
@@ -96,38 +170,44 @@ function fillFiltros() {
   }
 }
 
-// Nivel crítico: solo el perfil de cliente global lo edita (el de sucursal y el admin no ven este bloque; el admin
-// usa la ficha del cliente).
-const puedeConfigurar = () => isClienteMode() && currentRol === 'cliente' && (currentSucursalId === null || currentSucursalId === undefined);
-function pintarConfig() {
-  const card = $('alert-config');
-  card.hidden = !(puedeConfigurar() && umbrales);
-  if (card.hidden) return;
-  $('alert-umbral').value = String(umbrales.umbral_critico_mm).replace('.', ',');
-  $('alert-histeresis').value = String(umbrales.alerta_histeresis_mm ?? '').replace('.', ',');
-  $('alert-config-error').textContent = '';
-}
+// Aviso para el administrador de empresa. El texto va desde aquí porque el HTML todavía trae el de la versión anterior
+// (solo «desgaste límite»); al corregir el HTML, esta asignación sobra.
+const AVISO_UMBRALES = 'Los umbrales de las alertas se ajustan en Empresa > Umbrales.';
+const pintarAviso = () => {
+  const aviso = $('alert-umbral-aviso');
+  aviso.textContent = AVISO_UMBRALES;
+  aviso.hidden = !esAdminEmpresa();
+};
 
+let carga = 0, claveCargada = null;
 export async function load() {
+  const mia = ++carga;
   $('alert-msg').textContent = '';
-  setHtml($('alert-tbody'), filaEstado(6, estadoCarga('Cargando alertas…')));
   await contextoListo();
-  const [al, res, est, vtp, cfg] = await Promise.all([
+  if (mia !== carga) return;
+  // Al actualizar la misma sucursal la lista se queda; si cambió, se borran filas y cifras de la anterior.
+  const clave = hayFiltroSeccional() ? String(sucursalSeleccionada()) : '';
+  if (clave !== claveCargada) {
+    $('alert-count').textContent = '';
+    setHtml($('alert-chips'), html``);
+    setHtml($('alert-tbody'), filaEstado(5, estadoCarga('Cargando alertas…')));
+  }
+  const [al, res, est, vtp] = await Promise.all([
     fetchAll((from, to) => db.from('v_alertas').select('*').order('vehiculo_id').order('posicion').range(from, to),
       { pageSize: PAGE_SIZE, max: MAX_FILAS }),
     isClienteMode() ? Promise.resolve({ data: [], error: null }) : db.from('v_resumen_flota_cliente').select('cliente_id,nombre').order('nombre'),
     // Solo para colorear el mini vehículo: si falla, las ruedas salen sin datos y la lista sigue funcionando.
     fetchAll((from, to) => db.from('v_estado_neumaticos').select('*').order('vehiculo_id').order('posicion').range(from, to), { pageSize: PAGE_SIZE, max: MAX_FILAS * 2 }),
-    fetchAll((from, to) => filtrarConsulta(db.from('vehiculos').select('id,tipo_ruedas')).order('id').range(from, to), { pageSize: PAGE_SIZE, max: MAX_FILAS * 2 }),
-    puedeConfigurar() ? db.from('clientes').select('id,umbral_critico_mm,umbral_bajo_mm,umbral_retiro_mm,alerta_histeresis_mm').limit(1) : Promise.resolve({ data: [], error: null }),
+    fetchAll((from, to) => filtrarConsulta(db.from('vehiculos').select('id,tipo_ruedas,distribucion')).order('id').range(from, to), { pageSize: PAGE_SIZE, max: MAX_FILAS * 2 }),
   ]);
-  if (al.error || res.error) { showToast(userError(al.error || res.error), true); setHtml($('alert-tbody'), filaEstado(6, estadoError('', 'loadAlertas'))); return; }
+  if (mia !== carga) return;
+  pintarAviso(); // antes del retorno por error: el aviso no depende de que la lista cargue
+  if (al.error || res.error) { console.error(al.error || res.error); claveCargada = null; setHtml($('alert-tbody'), filaEstado(5, estadoError('', 'loadAlertas'))); return; }
+  claveCargada = clave;
   alertas = filtrarFilas(al.rows);
-  tipos = vtp.error ? new Map() : new Map(vtp.rows.map(v => [v.id, v.tipo_ruedas]));
+  tipos = vtp.error ? new Map() : new Map(vtp.rows.map(v => [v.id, tipoLayout(v)]));
   porVeh = est.error ? new Map() : agruparPorVehiculo(est.rows);
   clientes = res.data || [];
-  umbrales = cfg.error ? null : ((cfg.data || [])[0] || null);
-  pintarConfig();
   fillFiltros();
   $('alert-msg').textContent = al.truncated ? `Se muestran las primeras ${MAX_FILAS} alertas: la lista está incompleta.` : '';
   render();
@@ -135,7 +215,7 @@ export async function load() {
 
 // Ejecuta una RPC de transición y recarga; los errores se traducen (42501, alerta ya resuelta, datos inválidos).
 async function transicion(fn, params, aviso) {
-  if (ocupado) return false;
+  if (ocupado || esAdmin()) return false;
   ocupado = true;
   try {
     const { error } = await db.rpc(fn, params);
@@ -151,9 +231,15 @@ async function transicion(fn, params, aviso) {
 
 registerActions({
   alertasEstado(e) {
-    const sel = $('alert-estado');
-    sel.value = sel.value === e ? '' : e;
+    estadoSel = e;
+    visibles = POR_TANDA;
     render();
+  },
+  // Desde Inicio: abre Alertas en «Abiertas», aunque antes se hubiera elegido otro filtro.
+  alertasVerAbiertas() {
+    estadoSel = 'abierta';
+    visibles = POR_TANDA;
+    switchView('alertas');
   },
   async alertasReconocer(id) {
     if (await transicion('alerta_reconocer', { p_alerta_id: Number(id), p_nota: null }, 'Alerta reconocida')) reloadActiveView();
@@ -165,9 +251,10 @@ registerActions({
     if (await transicion('alerta_silenciar', { p_alerta_id: Number(id), p_hasta: null, p_motivo: null }, 'Silencio quitado')) reloadActiveView();
   },
   alertasResolver(id) {
+    if (esAdmin()) return;
     const a = alertas.find(x => String(x.alerta_id) === String(id));
     pendiente = Number(id);
-    $('alerta-sub').textContent = a ? [etiquetaCoche(a.vehiculo_nombre), a.mensaje].filter(Boolean).join(' · ') : '';
+    $('alerta-sub').textContent = a ? [etiquetaCoche(a.vehiculo_nombre), comaDecimal(detalleAlerta(a))].filter(Boolean).join(' · ') : '';
     $('alerta-nota').value = '';
     $('alerta-error').textContent = '';
     $('alerta-confirmar').disabled = false;
@@ -175,30 +262,24 @@ registerActions({
   },
   alertasCerrarResolver() { $('modal-alerta').classList.remove('show'); pendiente = null; },
   async alertasConfirmarResolver() {
-    if (pendiente === null) return;
+    if (pendiente === null || esAdmin()) return;
     const v = validarNota($('alerta-nota').value);
     if (!v.ok) { $('alerta-error').textContent = v.error; return; }
     if (await transicion('alerta_resolver', { p_alerta_id: pendiente, p_nota: v.nota }, 'Alerta resuelta')) {
       $('modal-alerta').classList.remove('show'); pendiente = null; reloadActiveView();
     }
   },
-  async alertasGuardarConfig() {
-    if (!umbrales) return;
-    const u = validarUmbralCritico($('alert-umbral').value, { retiro: umbrales.umbral_retiro_mm, bajo: umbrales.umbral_bajo_mm });
-    const h = validarHisteresis($('alert-histeresis').value);
-    const err = !u.ok ? u.error : (!h.ok ? h.error : '');
-    $('alert-config-error').textContent = err;
-    if (err) return;
-    $('alert-config-guardar').disabled = true;
-    const ok = await transicion('alerta_configurar', { p_cliente_id: null, p_umbral_critico_mm: u.valor, p_histeresis_mm: h.valor }, 'Nivel crítico actualizado');
-    $('alert-config-guardar').disabled = false;
-    if (ok) reloadActiveView();
-  },
   loadAlertas: () => load(),
+  alertasMas: () => { visibles += POR_TANDA; render(); },
 });
 
 export function init() {
-  ['alert-estado', 'alert-cliente'].forEach(id => $(id).addEventListener('change', render));
+  // Cambiar de cliente vuelve al filtro «Abiertas».
+  const desdeArriba = () => { visibles = POR_TANDA; render(); };
+  $('alert-cliente').addEventListener('change', () => { estadoSel = 'abierta'; $('alert-tipo').value = ''; desdeArriba(); });
+  $('alert-tipo').addEventListener('change', desdeArriba);
+  $('alert-orden').addEventListener('change', desdeArriba);
+  $('alert-tbody').addEventListener('click', abrirFila);
 }
 
 registerView('alertas', 'Alertas', load);

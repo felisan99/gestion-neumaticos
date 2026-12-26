@@ -2,7 +2,7 @@
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  etiquetaEstado, estaAbierto, accionesDe, cubiertasEnviables, validarEnvio, validarDictamen, validarRechazo,
+  etiquetaEstado, etiquetaBanda, estaAbierto, accionesDe, cubiertasEnviables, validarEnvio, validarDictamen, validarRechazo,
   validarAceptacion, traducirErrorRecauchutado, ERROR_GENERICO_RECAUCHUTADO,
 } from '../../assets/js/domain/recauchutado.js';
 
@@ -18,14 +18,15 @@ describe('estados y acciones', () => {
   test('acciones por estado', () => {
     assert.deepEqual(accionesDe('enviado').map(a => a.id), ['dictamen']);
     assert.deepEqual(accionesDe('apto').map(a => a.id), ['aceptar', 'rechazar']);
+    assert.deepEqual(accionesDe('apto').map(a => a.label), ['Aceptar recauchutado', 'Rechazar recauchutado']);
     assert.deepEqual(accionesDe('recibido'), []);
     assert.deepEqual(accionesDe('rechazado'), []);
     assert.deepEqual(accionesDe(undefined), []);
   });
-  test('cubiertas enviables: sin vida máxima y sin proceso abierto', () => {
-    const cub = [{ id: 1, vida: 0 }, { id: 2, vida: 3 }, { id: 3, vida: 1 }, { id: 4 }];
+  test('cubiertas enviables: la vida no limita, solo excluye el proceso abierto', () => {
+    const cub = [{ id: 1, vida: 0 }, { id: 2, vida: 3 }, { id: 3, vida: 1 }, { id: 4 }, { id: 5, vida: 7 }];
     const proc = [{ neumatico_id: 3, estado: 'apto' }, { neumatico_id: 1, estado: 'rechazado' }];
-    assert.deepEqual(cubiertasEnviables(cub, proc).map(c => c.id), [1, 4]);
+    assert.deepEqual(cubiertasEnviables(cub, proc).map(c => c.id), [1, 2, 4, 5]);
     assert.deepEqual(cubiertasEnviables(null, null), []);
   });
 });
@@ -68,7 +69,9 @@ describe('validarAceptacion', () => {
     const r = validarAceptacion({ ...base, bandaMarca: ' Vipal ', costo: '400,50', moneda: 'usd', sucursalId: '2' }, HOY);
     assert.deepEqual(r.args, { p_id: 4, p_profundidad_mm: 16.5, p_banda_marca: 'Vipal', p_banda_modelo: null, p_costo: 400.5,
       p_moneda: 'USD', p_fecha: null, p_sucursal_id: 2, p_notas: null });
-    assert.equal(validarAceptacion(base, HOY).args.p_moneda, 'UYU');
+    assert.equal(validarAceptacion(base, HOY).args.p_moneda, null);
+    assert.equal(validarAceptacion({ ...base, moneda: '  ' }, HOY).args.p_moneda, null);
+    assert.equal(validarAceptacion({ ...base, moneda: 'US' }, HOY).error, 'La moneda debe ser un código de 3 letras');
     assert.equal(validarAceptacion(base, HOY).args.p_costo, null);
   });
   test('profundidad: obligatoria y entre 0 y 30', () => {
@@ -90,13 +93,35 @@ describe('traducirErrorRecauchutado', () => {
   test('mensajes', () => {
     assert.match(traducirErrorRecauchutado({ code: '42501' }), /Sin permiso/);
     assert.match(traducirErrorRecauchutado({ code: 'P0002' }), /ya no existe/);
-    assert.match(traducirErrorRecauchutado({ code: '55000', message: 'la cubierta está montada: retirarla' }), /montada/);
+    assert.match(traducirErrorRecauchutado({ code: '55000', message: 'la cubierta está montada: retirarla' }), /montado/);
     assert.match(traducirErrorRecauchutado({ code: '55000', message: 'la cubierta ya está en recauchutado' }), /ya está en recauchutado/);
     assert.match(traducirErrorRecauchutado({ code: '55000', message: 'el recauchutado ya tiene dictamen' }), /cambió de estado/);
-    assert.match(traducirErrorRecauchutado({ code: '23514', message: 'la carcasa ya alcanzó la vida máxima' }), /vida máxima/);
     assert.match(traducirErrorRecauchutado({ code: '23514', message: 'fecha inválida' }), /fecha/);
     assert.match(traducirErrorRecauchutado({ code: '22023', message: 'x' }), /inválidos/);
     assert.equal(traducirErrorRecauchutado({ message: 'boom' }), ERROR_GENERICO_RECAUCHUTADO);
     assert.equal(traducirErrorRecauchutado(null), ERROR_GENERICO_RECAUCHUTADO);
   });
+});
+
+test('etiquetaBanda: sin jerga de «vida»', () => {
+  assert.equal(etiquetaBanda(0), 'Banda original');
+  assert.equal(etiquetaBanda(1), 'Recauchutado nº 1');
+  assert.equal(etiquetaBanda('2'), 'Recauchutado nº 2');
+  assert.equal(etiquetaBanda(null), 'Banda original');
+});
+
+// H18: sugerencias de proveedor y aviso del envío.
+import { proveedoresUsados, avisoEnvio, identificadorCubierta } from '../../assets/js/domain/recauchutado.js';
+
+test('proveedoresUsados: sin repetir, el más reciente primero, ignora vacíos y mayúsculas', () => {
+  assert.deepEqual(proveedoresUsados([{ proveedor: 'Sur' }, { proveedor: ' norte ' }, { proveedor: 'SUR' }, { proveedor: '' }, { proveedor: null }, {}]), ['Sur', 'norte']);
+  assert.deepEqual(proveedoresUsados(null), []);
+  assert.deepEqual(proveedoresUsados([]), []);
+});
+
+test('avisoEnvio: nombra la cubierta y el proveedor', () => {
+  assert.equal(avisoEnvio({ numero_quema: 'S-001' }, ' Sur '), 'S-001 enviado a Sur');
+  assert.equal(avisoEnvio({ idneumatico: 'N7' }, 'Sur'), 'N7 enviado a Sur');
+  assert.equal(avisoEnvio({}, 'Sur'), 'Sin quema enviado a Sur');
+  assert.equal(identificadorCubierta(null), 'Sin quema');
 });

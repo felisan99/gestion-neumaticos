@@ -1,7 +1,10 @@
 // Handler de la API de proveedor. Sin efectos de módulo ni acceso a red directo:
 // todo lo externo entra por `Deps` (ver types.ts) para poder probarlo con dobles.
+import { leerConfiguracion, leerDistribucion } from './distribuciones.ts';
 import { aColumnasBd, aLecturaApi, CAMPOS_API, type LecturaApi } from './mapping.ts';
-import type { Deps, GuardarArgs, ItemRpc, LogEntrada } from './types.ts';
+import { leerOdometro } from './odometro.ts';
+import { type Deps, ErrorRpc, type GuardarArgs, type ItemRpc, type LogEntrada } from './types.ts';
+import { configuracionDe, ubicacionDe } from './ubicacion.ts';
 
 export const MAX_BODY_BYTES = 64 * 1024;
 export const MAX_LOGIN_BYTES = 4 * 1024;
@@ -9,7 +12,8 @@ export const MAX_MONTAJES = 40;
 export const MM_MAX = 40;
 export const RATE_CUENTA_POR_MIN = 120;
 export const RATE_LOGIN_IP_POR_MIN = 30;
-const PATENTE_RE = /^[A-Z0-9-]{3,12}$/;
+// La app escribe aquí también el número de coche, que puede tener 1 o 2 cifras; con letras se exigen 3 caracteres.
+const PATENTE_RE = /^(?:[A-Z0-9-]{3,12}|[0-9]{1,2})$/;
 /** Motivos por posición que devuelve api_guardar_montaje (docs/07 §9). */
 const MOTIVOS_POSICION = new Set([
   'vehiculo',
@@ -17,10 +21,14 @@ const MOTIVOS_POSICION = new Set([
   'sin_neumaticos',
   'sin_medicion',
   'incompleta',
+  'distribucion',
   'rango',
   'duplicado_distinto',
   'error',
 ]);
+const MES_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
+export const POR_PAGINA_DEFECTO = 50;
+export const POR_PAGINA_MAX = 200;
 const IDEM_KEY_RE = /^[\x21-\x7E]{1,128}$/;
 
 class HttpError extends Error {
@@ -52,6 +60,27 @@ function respuesta(body: unknown, status: number, requestId: string, extra: Reco
 async function sha256Hex(s: string): Promise<string> {
   const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s));
   return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+/**
+ * Lo que identifica el contenido de un guardado para la idempotencia. Distribución y odómetro entran solo si vienen:
+ * sin ellos el hash es el de siempre (una request en vuelo durante el despliegue no cambia de identidad) y con ellos,
+ * reutilizar una clave con otro valor es un conflicto (409). Son de tipos distintos (texto y número), no colisionan.
+ */
+function contenidoDelHash(
+  clienteId: number,
+  patente: string,
+  normalizados: unknown[],
+  distribucion: string | null,
+  odometro: number | null,
+): unknown[] {
+  return [
+    clienteId,
+    patente,
+    normalizados,
+    ...(distribucion !== null ? [distribucion] : []),
+    ...(odometro !== null ? [odometro] : []),
+  ];
 }
 
 /** uuid determinista derivado de un texto (para limitar por IP en la misma tabla). */
@@ -124,12 +153,12 @@ export function createHandler(deps: Deps, opciones: { newId?: () => string; ahor
     try {
       const path = ruta(req);
       const conocida = path === '/auth/login' || path === '/emenube/neumaticos/obtener_montaje' ||
-        path === '/emenube/neumaticos/guardar_montaje_mm';
+        path === '/emenube/neumaticos/guardar_montaje_mm' || path === '/emenube/neumaticos/vehiculos_inspeccionados';
       if (!conocida) return respuesta({ code: 404, message: 'No encontrado' }, 404, ctx.requestId);
       if (req.method !== 'POST') {
         return respuesta({ code: 405, message: 'Método no permitido' }, 405, ctx.requestId, { Allow: 'POST' });
       }
-      if (path === '/auth/login') return await login(req, ctx);
+      if (path === '/auth/login') return await login(req, ctx, ahora);
       return await autenticado(req, ctx, path, ahora);
     } catch (e) {
       if (e instanceof HttpError) {
@@ -141,7 +170,7 @@ export function createHandler(deps: Deps, opciones: { newId?: () => string; ahor
   };
 
   // ---------------------------------------------------------------- login
-  async function login(req: Request, c: Contexto): Promise<Response> {
+  async function login(req: Request, c: Contexto, ahora: () => number): Promise<Response> {
     const ip = (req.headers.get('x-forwarded-for') ?? '').split(',')[0].trim() || 'desconocida';
     // x-forwarded-for solo como pista: el cliente puede falsearla (docs/07 §4.5).
     if (!(await c.deps.db.rateLimit(await uuidDeTexto(ip), RATE_LOGIN_IP_POR_MIN))) {
@@ -157,8 +186,41 @@ export function createHandler(deps: Deps, opciones: { newId?: () => string; ahor
     if (!sesion) return invalido();
     // La cuenta debe ser de tipo 'api' con cliente; si no, misma respuesta (sin revelar el motivo).
     const perfil = await c.deps.db.getPerfil(sesion.user_id);
-    if (!perfil || perfil.rol !== 'api' || perfil.cliente_id == null) return invalido();
-    return respuesta({ code: 200, access_token: sesion.access_token }, 200, c.requestId);
+    // Un cliente dado de baja (deleted_at) corta la cuenta: mismo 401, sin revelar el motivo.
+    if (!perfil || perfil.rol !== 'api' || perfil.cliente_id == null || perfil.cliente_activo !== true) {
+      return invalido();
+    }
+    // Login exitoso -> una fila en ingesta_log (cuenta el uso mensual de logins). No bloquea
+    // el login si falla el registro (docs/07 §4.5: un fallo al escribir el log no rompe la respuesta).
+    try {
+      await c.deps.db.log({
+        request_id: c.requestId,
+        endpoint: 'login',
+        device_id: 'api:' + sesion.user_id,
+        cuenta: sesion.user_id,
+        cliente_id: perfil.cliente_id,
+        vehiculo_id: null,
+        status: 'ok',
+        http_code: 200,
+        motivo: null,
+        payload_resumen: {},
+        n_guardados: null,
+        n_fallidos: null,
+        duracion_ms: ahora() - c.inicio,
+      });
+    } catch {
+      console.warn(JSON.stringify({ level: 'warn', request_id: c.requestId, event: 'log_login_fallido' }));
+    }
+    // Para que la app pida el odómetro antes de medir, en lugar de enterarse con un 422 al guardar.
+    return respuesta(
+      {
+        code: 200,
+        access_token: sesion.access_token,
+        odometro_obligatorio: perfil.odometro_obligatorio_api === true,
+      },
+      200,
+      c.requestId,
+    );
   }
 
   // ------------------------------------------------- endpoints autenticados
@@ -170,10 +232,16 @@ export function createHandler(deps: Deps, opciones: { newId?: () => string; ahor
     if (!user) return no401();
     const perfil = await c.deps.db.getPerfil(user.id);
     // cliente_id SOLO del perfil, nunca del cuerpo.
-    if (!perfil || perfil.rol !== 'api' || perfil.cliente_id == null) return no401();
+    // cliente_activo: el cliente dado de baja también corta los tokens ya emitidos.
+    if (!perfil || perfil.rol !== 'api' || perfil.cliente_id == null || perfil.cliente_activo !== true) {
+      return no401();
+    }
     const cuenta = user.id;
     const clienteId = perfil.cliente_id;
-    const endpoint = path.endsWith('obtener_montaje') ? 'obtener_montaje' : 'guardar_montaje_mm';
+    const endpoint = path.slice(path.lastIndexOf('/') + 1) as
+      | 'obtener_montaje'
+      | 'guardar_montaje_mm'
+      | 'vehiculos_inspeccionados';
 
     const log: Omit<LogEntrada, 'status' | 'http_code' | 'duracion_ms'> & Partial<LogEntrada> = {
       request_id: c.requestId,
@@ -192,7 +260,11 @@ export function createHandler(deps: Deps, opciones: { newId?: () => string; ahor
       const entrada: LogEntrada = {
         ...log,
         motivo: motivo ?? log.motivo ?? null,
-        status: http >= 500 ? 'error' : http === 200 && (!motivo || motivo === 'fallo_parcial') ? 'ok' : 'rechazado',
+        status: http >= 500
+          ? 'error'
+          : http === 200 && (!motivo || motivo === 'fallo_parcial' || motivo === 'vehiculo_creado')
+          ? 'ok'
+          : 'rechazado',
         http_code: http,
         duracion_ms: ahora() - c.inicio,
       } as LogEntrada;
@@ -214,7 +286,9 @@ export function createHandler(deps: Deps, opciones: { newId?: () => string; ahor
       const body = await leerCuerpo(req, MAX_BODY_BYTES) as Record<string, unknown>;
       const res = endpoint === 'obtener_montaje'
         ? await obtener(body, c, clienteId, log)
-        : await guardar(body, req, c, clienteId, cuenta, log);
+        : endpoint === 'vehiculos_inspeccionados'
+        ? await inspeccionados(body, c, clienteId, log)
+        : await guardar(body, req, c, clienteId, cuenta, perfil.odometro_obligatorio_api === true, log);
       return await cerrar(res.response, res.motivo);
     } catch (e) {
       if (e instanceof HttpError) {
@@ -258,17 +332,48 @@ export function createHandler(deps: Deps, opciones: { newId?: () => string; ahor
         codigo: n.codigo ?? '',
         posicion: n.posicion,
         auxilio: n.auxilio ? 'si' : 'no',
+        ...ubicacionDe(n.posicion, r.distribucion || null, r.tipo_ruedas ?? null),
         ...aLecturaApi(n),
       }));
     return {
       response: respuesta(
-        { code: 200, matricula: r.matricula ?? '', numero: r.numero ?? '', data },
+        // `distribucion` ('' si el vehículo no la tiene definida) es aditiva: quien no la conoce la ignora.
+        {
+          code: 200,
+          matricula: r.matricula ?? '',
+          numero: r.numero ?? '',
+          distribucion: r.distribucion ?? '',
+          configuracion: configuracionDe(r.distribucion || null),
+          data,
+        },
         200,
         c.requestId,
       ),
       // Respuesta idéntica al contrato (code 200, data []); el motivo solo queda en ingesta_log.
       motivo: data.length === 0 ? 'sin_neumaticos' : null,
     };
+  }
+
+  // ------------------------------------------ vehiculos_inspeccionados
+  async function inspeccionados(
+    b: Record<string, unknown>,
+    c: Contexto,
+    clienteId: number,
+    log: { payload_resumen: Record<string, unknown> },
+  ): Promise<{ response: Response; motivo: string | null }> {
+    const mes = b.mes ?? null;
+    if (mes !== null && (typeof mes !== 'string' || !MES_RE.test(mes))) throw new HttpError(400, 'mes');
+    const entero = (v: unknown, defecto: number, max: number, motivo: string): number => {
+      if (v === undefined || v === null) return defecto;
+      if (typeof v !== 'number' || !Number.isInteger(v) || v < 1 || v > max) throw new HttpError(400, motivo);
+      return v;
+    };
+    const pagina = entero(b.pagina, 1, 100_000, 'pagina');
+    const porPagina = entero(b.por_pagina, POR_PAGINA_DEFECTO, POR_PAGINA_MAX, 'por_pagina');
+    log.payload_resumen = { ...(mes !== null ? { mes } : {}), pagina };
+    // La empresa sale del perfil de la cuenta: el pedido no puede elegirla.
+    const data = await c.deps.db.inspeccionados(clienteId, mes, pagina, porPagina);
+    return { response: respuesta({ code: 200, data }, 200, c.requestId), motivo: null };
   }
 
   // ------------------------------------------------------- guardar_mm
@@ -278,6 +383,7 @@ export function createHandler(deps: Deps, opciones: { newId?: () => string; ahor
     c: Contexto,
     clienteId: number,
     cuenta: string,
+    odometroObligatorio: boolean,
     log: {
       vehiculo_id: number | null;
       payload_resumen: Record<string, unknown>;
@@ -293,6 +399,23 @@ export function createHandler(deps: Deps, opciones: { newId?: () => string; ahor
     }
     const idem = req.headers.get('idempotency-key');
     if (idem !== null && !IDEM_KEY_RE.test(idem)) throw new HttpError(400, 'idempotency_key');
+    // Opcional: qué distribución de ejes tiene el vehículo (define qué neumático es cada posición). Un valor que no
+    // es del catálogo es un error del cliente (400), no algo que se ignore: la numeración de las posiciones dependería de él.
+    // `configuracion` es el mismo dato con los ejes; si vienen los dos, no pueden contradecirse.
+    const dist = leerDistribucion(b.distribucion);
+    const conf = leerConfiguracion(b.configuracion);
+    if (!dist.ok || !conf.ok) throw new HttpError(400, 'distribucion');
+    if (dist.valor !== null && conf.valor !== null && dist.valor !== conf.valor) {
+      throw new HttpError(400, 'distribucion');
+    }
+    const distribucion = dist.valor ?? conf.valor;
+    // RN-12: un valor inválido es error del cliente (400) siempre. Ausente solo se rechaza si el cliente exige el
+    // odómetro (422, sin llamar a la RPC). La RPC lo defiende también (22023): ver la llamada más abajo.
+    // Un odómetro menor que el del vehículo no es error aquí: la base lo guarda como sospechoso.
+    const od = leerOdometro(b.odometro_km);
+    if (!od.ok) throw new HttpError(400, 'odometro');
+    if (od.valor === null && odometroObligatorio) throw new HttpError(422, 'odometro');
+    const odometro = od.valor;
 
     const vistas = new Set<number>();
     const items: ItemRpc[] = [];
@@ -341,7 +464,8 @@ export function createHandler(deps: Deps, opciones: { newId?: () => string; ahor
 
     // Hash independiente del orden de los montajes.
     normalizados.sort((a, z) => (a as number[])[0] - (z as number[])[0]);
-    const hash = await sha256Hex(JSON.stringify([clienteId, patente, normalizados]));
+    const contenido = contenidoDelHash(clienteId, patente, normalizados, distribucion, odometro);
+    const hash = await sha256Hex(JSON.stringify(contenido));
     const args: GuardarArgs = {
       cliente_id: clienteId,
       cuenta,
@@ -350,10 +474,23 @@ export function createHandler(deps: Deps, opciones: { newId?: () => string; ahor
       sesion_id: crypto.randomUUID(),
       clave: idem !== null ? 'k:' + idem : 'h:' + hash,
       hash,
+      distribucion,
+      odometro_km: odometro,
     };
-    log.payload_resumen = { n_montajes: items.length, idempotency_key: idem !== null };
+    log.payload_resumen = {
+      n_montajes: items.length,
+      idempotency_key: idem !== null,
+      ...(distribucion !== null ? { distribucion } : {}),
+    };
 
-    const r = await c.deps.db.guardar(args);
+    // El flag puede cambiar entre la lectura del perfil y esta llamada: la RPC lo vuelve a exigir (22023 por el
+    // odómetro). Es el mismo 422 que el de arriba, no un fallo interno.
+    const r = await c.deps.db.guardar(args).catch((e: unknown) => {
+      if (e instanceof ErrorRpc && e.sqlstate === '22023' && e.detalle.includes('odometro')) {
+        throw new HttpError(422, 'odometro');
+      }
+      throw e;
+    });
     if (r.estado === 'conflicto') {
       return {
         response: respuesta({ code: 409, message: 'Idempotency-Key reutilizada con otro contenido' }, 409, c.requestId),
@@ -362,7 +499,13 @@ export function createHandler(deps: Deps, opciones: { newId?: () => string; ahor
     }
     if (r.resultados.length !== items.length) throw new Error('resultado_inconsistente');
     log.vehiculo_id = r.vehiculo_id ?? null;
-    const guardados = items.map((it, i) => ({ posicion: it.posicion, guardado: r.resultados[i].guardado === true }));
+    // `motivo` solo acompaña a un fallo y solo con el vocabulario cerrado: nunca sale texto de la base ni del pedido.
+    const guardados = items.map((it, i) => {
+      const x = r.resultados[i];
+      if (x.guardado === true) return { posicion: it.posicion, guardado: true };
+      const motivo = typeof x.motivo === 'string' && MOTIVOS_POSICION.has(x.motivo) ? x.motivo : 'error';
+      return { posicion: it.posicion, guardado: false, motivo };
+    });
     log.n_guardados = guardados.filter((g) => g.guardado).length;
     log.n_fallidos = guardados.length - log.n_guardados;
     // Recuento de motivos por posición (solo vocabulario cerrado de la RPC; nunca texto del cliente).
@@ -372,12 +515,15 @@ export function createHandler(deps: Deps, opciones: { newId?: () => string; ahor
         motivos[x.motivo] = (motivos[x.motivo] ?? 0) + 1;
       }
     }
+    // Alta de vehículo: solo la request que lo creó (un replay repite la respuesta pero no crea nada).
+    const alta = r.creado === true && r.replay !== true;
     log.payload_resumen = {
       ...log.payload_resumen,
       replay: r.replay === true,
+      ...(alta ? { vehiculo_creado: true, neumaticos_creados: r.neumaticos_creados ?? 0 } : {}),
       ...(Object.keys(motivos).length > 0 ? { motivos } : {}),
     };
-    // Motivo agregado para el admin. La respuesta a DAC no lo lleva: conserva {posicion, guardado}.
+    // Motivo agregado para el admin.
     const todasSinNeumaticos = r.resultados.length > 0 && r.resultados.every((x) => x.motivo === 'sin_neumaticos');
     return {
       response: respuesta({ code: 200, data: { guardados } }, 200, c.requestId),
@@ -387,6 +533,8 @@ export function createHandler(deps: Deps, opciones: { newId?: () => string; ahor
         ? 'sin_neumaticos'
         : log.n_fallidos > 0
         ? 'fallo_parcial'
+        : alta
+        ? 'vehiculo_creado'
         : null,
     };
   }

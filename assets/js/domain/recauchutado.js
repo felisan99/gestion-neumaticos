@@ -9,7 +9,9 @@ export const ESTADOS = [
 ];
 export const etiquetaEstado = id => (ESTADOS.find(e => e.id === id) || {}).label || String(id ?? '—');
 export const estaAbierto = estado => estado === 'enviado' || estado === 'apto';
-export const VIDA_MAXIMA = 3;
+
+// La «vida» es jerga de base de datos (docs/14 §5, regla 8): el operario ve la banda. 0 = banda original; N = recauchutado nº N.
+export const etiquetaBanda = vida => (Number(vida) > 0 ? `Recauchutado nº ${Number(vida)}` : 'Banda original');
 export const MAX_PROVEEDOR = 80;
 export const MAX_MOTIVO = 300;
 export const MAX_PROFUNDIDAD_MM = 30;
@@ -17,15 +19,37 @@ export const MAX_PROFUNDIDAD_MM = 30;
 // Acciones posibles de un proceso según su estado: enviado -> dictamen; apto -> aceptar o rechazar.
 export function accionesDe(estado) {
   if (estado === 'enviado') return [{ id: 'dictamen', label: 'Registrar dictamen' }];
-  if (estado === 'apto') return [{ id: 'aceptar', label: 'Aceptar' }, { id: 'rechazar', label: 'Rechazar' }];
+  if (estado === 'apto') return [{ id: 'aceptar', label: 'Aceptar recauchutado' }, { id: 'rechazar', label: 'Rechazar recauchutado' }];
   return [];
 }
 
-// Cubiertas que pueden enviarse: sin montar, con vida por debajo del máximo y sin proceso abierto.
+// Cubiertas que pueden enviarse: las que no tienen un proceso abierto. La vida es un contador sin tope (decisión del
+// dueño, 2026-11-28): una cubierta con tres o más recauchutados también se envía.
 export function cubiertasEnviables(cubiertas, procesos) {
   const abiertas = new Set((procesos || []).filter(p => estaAbierto(p.estado)).map(p => String(p.neumatico_id)));
-  return (cubiertas || []).filter(c => (c.vida ?? 0) < VIDA_MAXIMA && !abiertas.has(String(c.id)));
+  return (cubiertas || []).filter(c => !abiertas.has(String(c.id)));
 }
+
+// Identificador visible de una cubierta (el mismo que ve el operario en las listas): quema, o el id de dispositivo si no tiene.
+export const identificadorCubierta = c => (c && (c.numero_quema || c.idneumatico)) || 'Sin quema';
+
+// Proveedores ya usados, sin repetir (sin distinguir mayúsculas ni espacios de más) y con el más reciente primero: alimentan las sugerencias
+// del campo Proveedor para no volver a tipear el mismo nombre. `procesos` ya viene ordenado de más nuevo a más viejo.
+export function proveedoresUsados(procesos) {
+  const vistos = new Set();
+  const out = [];
+  for (const p of procesos || []) {
+    const nombre = String((p && p.proveedor) ?? '').trim();
+    const clave = nombre.toLowerCase();
+    if (!nombre || vistos.has(clave)) continue;
+    vistos.add(clave);
+    out.push(nombre);
+  }
+  return out;
+}
+
+// Aviso tras enviar: dice qué cubierta y a quién, en lugar de un genérico «actualizado».
+export const avisoEnvio = (cubierta, proveedor) => `${identificadorCubierta(cubierta)} enviado a ${String(proveedor).trim()}`;
 
 const vacio = v => v === null || v === undefined || String(v).trim() === '';
 const txt = v => (vacio(v) ? null : String(v).trim());
@@ -42,7 +66,7 @@ function fecha(f, hoy) {
 const sucursal = v => (vacio(v) ? null : Number(v));
 
 export function validarEnvio({ neumaticoId, proveedor, fecha: f, notas } = {}, { hoy = hoyISO() } = {}) {
-  if (vacio(neumaticoId)) return { ok: false, error: 'Elegir la cubierta' };
+  if (vacio(neumaticoId)) return { ok: false, error: 'Elegir el neumático' };
   const p = txt(proveedor);
   if (!p) return { ok: false, error: 'Falta el proveedor' };
   if (p.length > MAX_PROVEEDOR) return { ok: false, error: `El proveedor admite hasta ${MAX_PROVEEDOR} caracteres` };
@@ -89,8 +113,9 @@ export function validarAceptacion(d = {}, { hoy = hoyISO() } = {}) {
     if (!/^\d+(\.\d{1,2})?$/.test(s)) return { ok: false, error: 'El costo debe ser un número mayor o igual a 0, con hasta 2 decimales' };
     costo = Number(s);
   }
-  const moneda = (txt(d.moneda) || 'UYU').toUpperCase();
-  if (!/^[A-Z]{3}$/.test(moneda)) return { ok: false, error: 'La moneda debe ser un código de 3 letras' };
+  // Moneda vacía: p_moneda null, la base usa la moneda del cliente (igual que costo_registrar).
+  const moneda = txt(d.moneda)?.toUpperCase() ?? null;
+  if (moneda !== null && !/^[A-Z]{3}$/.test(moneda)) return { ok: false, error: 'La moneda debe ser un código de 3 letras' };
   const bm = txt(d.bandaMarca);
   const bmo = txt(d.bandaModelo);
   if ((bm && bm.length > 60) || (bmo && bmo.length > 60)) return { ok: false, error: 'La marca y el modelo de la banda admiten hasta 60 caracteres' };
@@ -113,11 +138,10 @@ export function traducirErrorRecauchutado(err) {
   if (code === '42501' || msg.includes('permiso denegado') || msg.includes('permission denied')) return 'Sin permiso para gestionar el recauchutado';
   if (code === 'P0002' || msg.includes('inexistente')) return 'El registro ya no existe. Actualizar la lista';
   if (code === '55000') {
-    if (msg.includes('montada')) return 'La cubierta está montada. Retirarla del vehículo antes de enviarla';
-    if (msg.includes('ya está en recauchutado')) return 'La cubierta ya está en recauchutado';
+    if (msg.includes('montada')) return 'El neumático está montado. Retirarlo del vehículo antes de enviarlo';
+    if (msg.includes('ya está en recauchutado')) return 'El neumático ya está en recauchutado';
     return 'El proceso ya cambió de estado. Actualizar la lista';
   }
-  if (code === '23514' && msg.includes('vida máxima')) return 'La carcasa ya alcanzó la vida máxima (3 recauchutados)';
   if (msg.includes('fecha')) return 'La fecha no es válida';
   if (code === '22023' || code === '22004' || code === '22003' || code === '23514') return 'Datos del formulario inválidos';
   return ERROR_GENERICO_RECAUCHUTADO;

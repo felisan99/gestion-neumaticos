@@ -169,6 +169,37 @@ Estructura de docs/04 §2.1 y §2.2 más campos de docs/07 §4.5 (`endpoint, cue
 
 - **Defecto = denegar.** RLS activa en las 10 tablas; `anon` sin privilegios de tabla ni de función (y `alter default privileges ... revoke ... from anon`).
 - **Rol explícito:** `perfiles` + `is_admin()` / `current_cliente_id()` (`SECURITY DEFINER`, `STABLE`, `search_path=''`, execute solo para `authenticated`). Se acabó el "admin = sin fila en clientes" del lado servidor.
+
+### Matriz de roles vigente
+
+Un perfil por usuario (`perfiles.user_id`). Helpers `SECURITY DEFINER`: `is_admin()`, `current_cliente_id()`, `current_sucursal_id()` (apéndice B) y `precios_visibles()` (migración `20261116500000`). La figura «global» no tiene valor propio: es `rol = 'cliente'` con `sucursal_id` nulo. Las viñetas siguientes de esta sección son del diseño inicial y quedaron desactualizadas: el cliente ya escribe por RPC (apéndices B a G) y el stock, los precios y las sucursales los gestiona el perfil global. Esta matriz es la vigente.
+
+| Rol | Representación | Datos y operaciones |
+|---|---|---|
+| `admin` | `rol = 'admin'`, `cliente_id` nulo | Lectura y escritura entre todos los clientes. Exclusivas hoy: editar umbrales por UPDATE directo sobre `clientes`, cuentas de API, escritura sobre dispositivos, edición de Balance y de `precio_mensual`, lectura de `ingesta_log` y `audit_log`. No son exclusivas del router: la ficha de cliente, Balance y Clientes no usan `soloAdmin` (solo Dispositivos); las protege el menú y la RLS |
+| Cliente global | `rol = 'cliente'`, `sucursal_id` nulo | Todo su cliente: sucursales, stock, precios y costos, recauchutado, montaje y cambio de neumático, nivel crítico de alertas (`alerta_configurar`). Lee también `precio_mensual` de su cliente (ver nota) |
+| Cliente de sucursal | `rol = 'cliente'` con `sucursal_id` | Solo su sucursal; sin stock, precios ni costos de neumáticos (`precio_mensual` sí lo lee, ver nota); umbrales solo lectura |
+| `api` | `rol = 'api'` | Sin política ni acceso por PostgREST; solo vía `api-proveedor` con service role |
+| Sin perfil, `anon` | | Sin acceso |
+
+Nota: `precio_mensual` **no** es exclusivo del admin. `clientes` tiene grant de tabla completa a `authenticated` (`init_schema.sql:448`) y `clientes_self_select` (`:458`) deja a cualquier usuario del cliente, global o de sucursal, leer esa columna de su fila; la interfaz no la muestra, pero la API la entrega. Lo cerró la migración C2 (apéndice Q): hoy ningún rol de `authenticated` lee ni escribe esa columna.
+
+El primer usuario de cada cliente es global (trigger `clientes_sync_perfil`). Hoy no existe forma de quitar el acceso a un usuario.
+
+### Cambio de roles (estado: en curso, F10)
+
+El plan [docs/17](17-plan-roles-admin.md) separa el perfil `admin` (pasa a ser el **equipo Neumet**, sin renombrar el valor en la base) del **administrador de empresa** (el cliente global actual, con gestión de usuarios y umbrales). Estado: en curso (F10). Aplicadas en producción las migraciones A, B, C1 y C2; el front del equipo Neumet ya es de solo lectura y el administrador de empresa gestiona usuarios y umbrales desde Empresa. Quedan pendientes los renombres de interfaz y lo que figure en el tablero ([10](10-tablero.md)). Los nombres de la tabla siguen siendo los del plan.
+
+| Rol en la base | Rol en el plan | Qué cambia |
+|---|---|---|
+| `admin` | Equipo Neumet | Gana «Uso» por cliente; con la migración C2 solo mira dentro de las empresas (decisión P1 del dueño) |
+| Cliente global | Administrador de empresa | Gana Usuarios (crear, asignar sucursal, quitar acceso) y todos los umbrales; función nueva `admin_empresa_cliente_id()`; deja de ver `precio_mensual` (migración C2) |
+| Cliente de sucursal, `api` | Usuario de sucursal, Integración | Sin cambios |
+
+### Diseño inicial (desactualizado)
+
+Las viñetas siguientes son del diseño inicial; la matriz vigente es la de arriba.
+
 - **Cliente:** solo SELECT de sus filas (`vehiculos, dispositivos, mediciones, stock_neumaticos`, su fila de `clientes`; `neumaticos` a través del vehículo). El código revisado **no ejecuta ninguna escritura** en modo cliente (todas las mutaciones salen de pantallas `data-admin-only`, `app.js:89-91`), por eso no hay políticas de escritura para él. **No** ve `gastos`, `perfiles` de otros, `audit_log` ni `ingesta_log`.
 - **Rol `api`:** sin ninguna política (ni su propia fila de `perfiles`) ⇒ su JWT contra PostgREST ve 0 filas (docs/07 §4.1). Acceso solo vía Edge Function con service role, que debe filtrar por `cliente_id` del token.
 - **`mediciones`:** sin política INSERT/UPDATE/DELETE para usuarios; las inserta solo service_role; admin y cliente solo leen.
@@ -184,9 +215,9 @@ Estructura de docs/04 §2.1 y §2.2 más campos de docs/07 §4.5 (`endpoint, cue
 4. ¿`vehiculo.cliente_id` puede cambiarse con neumáticos asignados? `neumaticos.cliente_id` es redundante y podría quedar inconsistente (la RLS usa el vehículo, no esa columna).
 5. Formato del `numero` (docs/07 §5).
 6. Los datos existentes (si se migran) pueden violar los CHECK nuevos (MAC con `-`, mm fuera de 0..40, patentes duplicadas por cliente).
-7. `crear-cliente` y `guardar-montaje-mm` no están versionadas: confirmar que `crear-cliente` crea la fila `clientes` con `auth_user_id` (el trigger crea el perfil) y que la ingesta inserta con service_role.
+7. `crear-cliente` y `guardar-montaje-mm` no están versionadas: confirmar que `crear-cliente` crea la fila `clientes` con `auth_user_id` (el trigger crea el perfil) y que la ingesta inserta con service_role (la RPC `api_guardar_montaje` también crea vehículos y neumáticos: apéndice R).
 8. Primer administrador: debe crearse a mano en `perfiles` (instrucciones al final de la migración). Sin ello, nadie puede usar el panel.
-9. Un cliente = un usuario (1:1, `auth_user_id` unique y `perfiles` PK en `user_id`); si cambia (roadmap, decisión 1) habrá que ajustar.
+9. Resuelta en F10 (docs/17): un cliente tiene un administrador de empresa (perfil `cliente` sin sucursal) y usuarios de sucursal, todos en `perfiles` (PK en `user_id`: un usuario pertenece a un solo cliente). `clientes.auth_user_id` (unique) es solo el vínculo del primer administrador y, desde C2, no se escribe por la API (apéndices N y Q).
 
 ## 6. Cómo se validó
 
@@ -229,7 +260,7 @@ Admin ve todo; un cliente solo lo suyo; el perfil `api` y usuarios sin perfil, 0
 
 - **Promedio**: `round((mm1+mm2+mm3)/3, 2)` (trigger existente).
 - **Semáforo** (con los umbrales del cliente del vehículo): `sin_datos` si no hay promedio; `critico` si `promedio < umbral_critico`; `bajo` si `promedio < umbral_bajo`; si no `ok`. Límites: 5.00 es `bajo`, 4.99 `critico`, 8.00 `ok`, 7.99 `bajo` (con 8/5).
-- **Desgaste irregular**: `max(mm1,mm2,mm3) - min(mm1,mm2,mm3) > irregularidad_mm` (estricto: 2.0 con umbral 2.0 no alerta). Ojo: `app.js` hoy usa `|mm1-mm3| >= 1.5`; las vistas usan las tres huellas y el umbral del cliente.
+- **Desgaste irregular**: `max(mm1,mm2,mm3) - min(mm1,mm2,mm3) > irregularidad_mm`, con `clientes.irregularidad_mm` (por defecto 2). Estricto: con umbral 2.0, una diferencia de 2.0 no alerta. Es la regla de la alerta de la base (`desgaste_irregular`) y la que usan las vistas de flota y de detalle del vehículo. La lectura de una medición (`unevenWear` en `assets/js/domain/desgaste.js`, visible en `assets/js/views/mediciones.js`) usa la misma regla y el umbral del cliente (CA-06).
 - **Tasa mm/semana** = `-regr_slope(promedio, epoch(created_at)) * 604800` sobre las mediciones de los **últimos 90 días** de cada **neumático** montado (apéndice D), con **tiempo transcurrido** (no fechas). Solo hay tasa con **al menos 3 mediciones y 14 días** entre la primera y la última de la ventana; si no, `null` («mediciones insuficientes»). La ventana se **reinicia** en el último evento de `reencauche`, `reparacion` o `montaje` del neumático (`eventos_neumatico.neumatico_id`; la rotación no reinicia) y una pendiente negativa da `null` (nunca hay tasa negativa). `n_mediciones_90d` cuenta las mediciones de los últimos 90 días sin reinicio. Desde `20261111000000_tasa_y_rendimiento.sql` la vista se calcula por neumático con sondas a `mediciones_idneumatico_idx` (y, solo para el histórico sin `idneumatico`, a `mediciones_veh_pos_fecha_idx`). Positivo = se está gastando. Un neumático nuevo no mezcla puntos del viejo y, tras rotar, la tasa acompaña al neumático. A diferencia de `mAnalysis` (primera vs última medición), no usa solo los extremos.
 - **Semanas hasta crítico / retiro** = `max(promedio - umbral, 0) / tasa` si `tasa > 0`, si no `null` (0 si ya está por debajo del umbral). El retiro por defecto es 3 mm, igual que el `LIMIT` de `mAnalysis`.
 - **Alertas** (`severidad`): `critico` (3); `bajo` (2); `cruza_critico_pronto` (2: estado ok o bajo con `semanas_hasta_critico <= 4`, `valor` = semanas); `desgaste_irregular` (2, `valor` = diferencia en mm); `sin_medir` (1: neumático montado sin ninguna medición, o última medición más vieja que `dias_sin_medir_alerta` días, `valor` = días o null).
@@ -286,7 +317,7 @@ Políticas reescritas (solo `SELECT` del cliente): `vehiculos`, `dispositivos`, 
 ## B.2 Panel
 - **Cliente global con sucursales**: selector "Todas las sucursales / …" en la barra superior (`core/seccional.js`). Filtra Inicio, Flota, Alertas, Reportes, Vehículos, Dispositivos, Salud y Mediciones por `vehiculos.sucursal_id` / `dispositivos.sucursal_id`. Inicio, Reportes, Vehículos, Dispositivos y Mediciones filtran en el servidor; Flota, Alertas y Salud filtran en el navegador (las vistas v_* no traen la sucursal) y Flota recalcula los KPI desde las filas filtradas.
 - **Perfil de sucursal**: no ve el selector (la RLS ya limita todo); el rol se muestra como "Sucursal".
-- **Admin** (Ficha de cliente > "Sucursales y usuarios"): alta/renombrar/eliminar sucursales, asignar vehículos y dispositivos, y crear usuarios globales o de sucursal con la función `crear-usuario-seccional` (invitación por email o contraseña de 12+ caracteres). No se vincula un usuario Auth ya existente: la API de Auth no permite buscarlo por email de forma fiable; se invita a uno nuevo.
+- **Administrador de empresa** (rol `cliente` sin sucursal; vistas Empresa y Sucursales): crea usuarios de sucursal de su empresa con la función `crear-usuario-seccional` (invitación por email o contraseña de 12+ caracteres); el equipo Neumet (`admin`) recibe 403 en esa función y ve «Sucursales y usuarios» de la Ficha de cliente solo en lectura (salvo asignar un dispositivo a una sucursal). No se vincula un usuario Auth ya existente: la API de Auth no permite buscarlo por email de forma fiable; se invita a uno nuevo.
 - La detección de rol usa ahora `perfiles` (un usuario de sucursal no figura en `clientes.auth_user_id`) con el vínculo `clientes.auth_user_id` como respaldo.
 
 ## B.3 Datos de demo
@@ -334,7 +365,7 @@ política de lectura) y siempre del mismo cliente del vehículo; el de sucursal 
 
 `views/cambio-neumatico.js` registra `neumatico-cambiar` (`data-vehiculo-id`, `data-posicion`; `core/actions.js` pasa esos números como argumentos si no hay `data-args`) y
 `neumatico-rotar-pos`; lógica pura y traducción de errores en `domain/cambio-neumatico.js`. Al terminar emite `neumet:neumatico-cambiado` y recarga la vista activa.
-Punto de entrada temporal: botón "Cambiar neumático" en el modal de ciclo de vida.
+Punto de entrada temporal: botón "Cambiar neumático" en el modal de ciclo de vida abierto desde la lista de vehículos; abierto desde el detalle (administrador de empresa) el bloque se oculta, porque la acción de la rueda ya existe.
 
 ## C.4 Pruebas
 
@@ -467,7 +498,7 @@ No se migran ni se tocan: `stock_neumaticos` sigue con su cantidad y su RLS (sol
 
 ## F.6 Panel
 
-`views/stock.js` y `domain/stock-cubiertas.js`: lista con distintivo de condición (con texto: no depende del color), filtros por sucursal y condición, búsqueda por quema, marca o modelo, y las acciones Editar, Mover y Eliminar; «Agregar cubierta» (el admin elige el cliente). El filtro de sucursal de la barra superior es de vehículos y se oculta en Stock. El buscador global (`core/buscador.js`) suma las quemas de las cubiertas en stock: una coincidencia abre Stock filtrado; varias, una lista. Textos: `docs/14`.
+`views/stock.js` y `domain/stock-cubiertas.js`: lista con distintivo de condición (con texto: no depende del color), filtros por sucursal y condición, búsqueda por quema, marca o modelo, y las acciones Editar, Cambiar sucursal (antes «Mover»), Enviar a recauchutar y Eliminar; «Agregar cubierta» (el admin elige el cliente). El filtro de sucursal de la barra superior es de vehículos y se oculta en Stock. El buscador global (`core/buscador.js`) suma las quemas de las cubiertas en stock: una coincidencia abre Stock filtrado; varias, una lista. Textos: `docs/14`.
 
 ## F.7 Riesgos y límites
 
@@ -492,7 +523,7 @@ Monta un neumático en una posición **libre**. Origen: una cubierta del stock (
 
 | Regla | Detalle |
 |---|---|
-| Posición | Entero de 1 a 99. **Esperada** según el tipo del vehículo: 1-10 si `tipo_ruedas = 10`, 1-16 si es 16, y **99 = auxilio**. Igual que `layoutRuedas` del panel, un vehículo de 10 con algún neumático montado en 11..98 se trata como de 16. Las posiciones 17..98 no se crean aquí (las crea la ingesta de la API). Fuera de lo esperado: `23514` |
+| Posición | Entero de 1 a 99. **Esperada** según el tipo del vehículo: 1-10 si `tipo_ruedas = 10`, 1-16 si es 16, y **99 = auxilio**. Igual que `layoutRuedas` del panel, un vehículo de 10 con algún neumático montado en 11..98 se trata como de 16. Las posiciones 17..98 no se crean aquí ni por la API (la ingesta solo crea 1..16 y 99, apéndice R). Fuera de lo esperado: `23514` |
 | Libre | Si cualquier fila ocupa `(vehiculo_id, posicion)` (también un neumático aparcado): `55000` «la posición N ya tiene un neumático». Un segundo auxilio: `55000` |
 | Cubierta del stock | Solo admin o perfil global (sucursal: `42501`), del **mismo cliente** que el vehículo, sin vehículo y `almacenado`; si no (inexistente, de otro cliente o ya montada, mismo mensaje): `P0002`. Misma fila: conserva quema, `idneumatico`, `km_previos` y mediciones; `sucursal_id` pasa a `NULL` y el trigger convierte «Nuevo» en «Usado». El costo de compra se imputa solo en el primer montaje |
 | Ingresado a mano | `p_nuevo` (jsonb): `marca` (obligatoria, hasta 60), `modelo`, `codigo`, `numero_quema` (hasta 40, **única por cliente** sin distinguir mayúsculas: `23505`), `km_previos` (entero 0..999999999), `fecha_compra` (no futura), `precio` (≥ 0), `vida` (entero 0..3; con vida > 0 nace «Recauchutado», si no «Usado»). Una clave desconocida da `22023`. `idneumatico` = `CN-<vehículo>-<posición>-<8 hex>` (el mismo formato que genera `neumatico_cambiar`) |
@@ -500,7 +531,7 @@ Monta un neumático en una posición **libre**. Origen: una cubierta del stock (
 | Evento | `montaje` con `posicion_destino`, `odometro_km`, `costo`, `sucursal_origen_id` (cubierta del stock) y `notas` |
 | Concurrencia | El vehículo queda bloqueado: dos montajes simultáneos en la misma posición se serializan (uno confirma, el otro `55000`). La cubierta se bloquea `FOR UPDATE`: la misma cubierta en dos vehículos, uno confirma y el otro `P0002` |
 
-## G.2 `neumatico_desmontar(p_vehiculo_id, p_posicion, p_destino, p_motivo, p_odometro_km, p_sucursal_stock, p_quema)`
+## G.2 `neumatico_desmontar(p_vehiculo_id, p_posicion, p_destino, p_motivo, p_odometro_km, p_sucursal_stock, p_quema, p_motivo_codigo, p_motivo_texto)`
 
 Retira el neumático **montado** de una posición **sin poner otro** (corrige un montaje equivocado). Sin neumático montado ahí: `P0002`.
 
@@ -508,9 +539,9 @@ Retira el neumático **montado** de una posición **sin poner otro** (corrige un
 |---|---|
 | `almacenado` (stock) | Solo admin o perfil global. Misma fila sin vehículo ni posición, en la sucursal indicada (del mismo cliente o `null` = sin sucursal), conservando quema, condición y mediciones. Necesita quema (la propia o `p_quema`, `22023` si falta, `23505` si ya existe). Evento `desmontaje` con la sucursal de destino |
 | `reparacion` | Queda «aparcado» en el vehículo (posición libre de 98 hacia abajo, como en `neumatico_cambiar`) con estado `reparacion` y condición `reparado`. Evento `desmontaje` |
-| `baja` | Motivo obligatorio (hasta 200). Aparcado con estado `baja`, `fecha_baja` y `motivo_baja`. Evento `baja` |
+| `baja` | Motivo obligatorio del catálogo de baja, o `otro` con texto (hasta 300). Aparcado con estado `baja`, `fecha_baja` y `motivo_baja` (etiqueta del catálogo, o el texto con `otro`). Evento `baja` |
 
-El odómetro opcional sigue la misma regla. La sucursal y la quema solo se aceptan con destino stock.
+El odómetro lo exige el flag `clientes.odometro_obligatorio` (AA.1, RN-12). La sucursal y la quema solo se aceptan con destino stock. El motivo es obligatorio en los tres destinos (RN-14): `p_motivo_codigo` sale del catálogo `motivos_movimiento` (tipo `baja` si el destino es `baja`, `desmontaje` si no) y, con `otro`, `p_motivo_texto` (1 a 300). El `p_motivo` de texto libre de la versión anterior se conserva por compatibilidad y no sirve de atajo.
 
 ## G.3 API de proveedor
 
@@ -645,7 +676,7 @@ Las vistas `security_invoker` (`v_estado_neumaticos`, `v_alertas`, `v_mediciones
 - `select('*')` sobre `neumaticos` o `eventos_neumatico` ya no funciona para `authenticated`: usar listas de columnas.
 
 ## K.5 Panel
-`core/precios.js` (`traerPrecios`, `traerCostos`) llama a las funciones solo si `puedeVerPrecios()` (admin o perfil global; espejo de `precios_visibles()` en `domain/rol.js`): el perfil de sucursal no hace la llamada. Se incorporan por `id` con `domain/precios.js` (`conValor`). Usan los precios: **Stock** (`views/stock.js`, cubiertas sin montar), **Ciclo de vida** (costo de cada evento) y **Neumáticos del vehículo** del admin (`views/neumaticos.js`, que ya no hace `upsert` y no guarda si no pudo cargar los precios, para no pisarlos con vacío). El reporte imprimible dejó de pedir `precio_unidad` (no lo mostraba).
+`core/precios.js` (`traerPrecios`, `traerCostos`) llama a las funciones solo si `puedeVerPrecios()` (admin o perfil global; espejo de `precios_visibles()` en `domain/rol.js`): el perfil de sucursal no hace la llamada. Se incorporan por `id` con `domain/precios.js` (`conValor`). Usan los precios: **Stock** (`views/stock.js`, cubiertas sin montar), **Ciclo de vida** (costo de cada evento) (el editor «Neumáticos del vehículo» del admin, `views/neumaticos.js`, se retiró en el PR 9a de F10: el equipo Neumet ya no escribe neumáticos). El reporte imprimible dejó de pedir `precio_unidad` (no lo mostraba).
 
 ## K.6 Pruebas
 SQL `tests/sql/t_90_precios_solo_global.sql`: contrato de privilegios (tabla, columna, columnas nuevas, `anon`, `PUBLIC`), sucursal Norte y Sur (denegado por select directo, `select *`, `to_jsonb`, filtro, orden, agregado y subconsulta; sigue leyendo el resto con su RLS; funciones vacías; vistas y funciones existentes; `neumatico_cambiar` con precio), global, admin (incluidas escrituras: insert, update por id, `RETURNING`; el upsert con `excluded.precio_unidad` se documenta como denegado), otro cliente, rol `api`, sin perfil y `anon`. Los tests existentes que leían precio o costo como `authenticated` usan ahora `test.pu(id)` / `test.cu(id)` (`01_fixtures.sql`). Smoke: `privilegios.fixture.js` emula los privilegios (cualquier `select('*')` o con las columnas sensibles falla con 42501 y la sucursal no puede llamar a las funciones; `precios.flow.js`). Unit `tests/unit/precios.test.mjs`. E2E `tests/e2e/specs/precios-solo-global.mjs`: matriz por la API real (403/42501 en todas las formas de pedir, funciones por rol contra la verdad SQL, Otra Empresa SA aislada, `anon`), el panel de sucursal sin precios, Stock y Ciclo de vida con importes, y la edición del admin sin pisar los demás precios.
@@ -750,7 +781,7 @@ Vida vigente en un evento = `vida_base` + eventos `reencauche` hasta él, con `v
 
 ## L.4 Panel y pruebas
 
-Panel: vista **Recauchutado** (admin y perfil global; `views/recauchutado.js`, `domain/recauchutado.js`): lista de procesos con las acciones de cada estado y «Enviar a recauchutar» (solo cubiertas del stock); Stock marca «En recauchutado» y oculta «Mover»; Reportes suma los grupos «Vida» y «Banda» al costo por km. Textos según `docs/14`.
+Panel: vista **Recauchutado** (admin y perfil global; `views/recauchutado.js`, `domain/recauchutado.js`): lista de procesos con las acciones de cada estado y «Enviar a recauchutar» (solo cubiertas del stock); Stock marca «En recauchutado», oculta «Cambiar sucursal» (antes «Mover») y ofrece «Enviar a recauchutar» en la fila de cada cubierta con vida menor a 3; Reportes suma los grupos «Vida» y «Banda» al costo por km. Textos según `docs/14`.
 
 Pruebas: SQL `tests/sql/t_91_recauchutado_carcasa.sql` (flujo completo, rechazos sin vida ficticia, guardia, matriz de roles, costos y km por vida, ponderación, planes), con doble pasada de la migración y PG16/PG17. Unitarias: `recauchutado.test.mjs`. Smoke: el menú de `inicio.flow.js`.
 
@@ -796,13 +827,13 @@ La alerta sigue al neumático: rotar no crea otra y cambiarlo la resuelve. Dispa
 - `alerta_reconocer(id, nota)`: `abierta` a `reconocida`; idempotente.
 - `alerta_silenciar(id, hasta, motivo)`: hasta 90 días; `hasta` nulo quita el silencio. La alerta sigue abierta.
 - `alerta_resolver(id, nota)`: nota obligatoria; motivo `manual`. Con el neumático aún bajo el umbral, la siguiente medición abre una alerta nueva.
-- `alerta_configurar(cliente, umbral_critico_mm, histeresis_mm)`: solo admin o perfil de cliente global (el de sucursal recibe 42501). Mantiene retiro < crítico < bajo (23514), un decimal (22023); reevalúa la flota.
+- `alerta_configurar(cliente, umbral_critico_mm, histeresis_mm)` (firma de 3 parámetros, reemplazada en el apéndice N por una de 8): solo admin o perfil de cliente global (el de sucursal recibe 42501). Mantiene retiro < crítico < bajo (23514), un decimal (22023); reevalúa la flota.
 - Resuelta o con estado incompatible: 55000. Alerta inexistente: 42501 para no admin (P0002 para admin). Rol `api`, sin perfil y `anon`: sin acceso.
 
 ## M.5 Panel
 
 - Alertas: tabla con estado (Abierta, Reconocida, Silenciada, siempre con texto y símbolo), mensaje, vehículo, posición y acciones: Ver vehículo (abre el coche en la rueda), Reconocer, Silenciar 7 días o Quitar silencio, y Resolver (modal con nota obligatoria). Filtro y chips por estado.
-- Bloque «Nivel crítico» (nivel y histéresis) solo para el cliente global; el admin edita el umbral desde la ficha del cliente (el trigger reevalúa igual).
+- Nivel crítico e histéresis: desde el PR 9c (docs/17) se editan en Empresa > Umbrales (`alerta_configurar`), no en Alertas; el equipo Neumet los ve en solo lectura en la ficha del cliente desde el PR 9a (el trigger reevalúa igual).
 - Inicio: «N alertas críticas sin reconocer» y enlace a Alertas.
 
 ## M.6 Pruebas
@@ -812,3 +843,940 @@ La alerta sigue al neumático: rotar no crea otra y cambiarlo la resuelve. Dispa
 ## M.7 Límites
 
 Sin anulaciones por eje, posición ni marca/modelo, sin destinatarios, correo ni reevaluación nocturna (docs/15 B.5, etapas 2 y 3). La reapertura a 7 días no es configurable todavía.
+
+---
+
+# Apéndice N · Administración de empresa: base (migración `20261119000000`, F10 PR 2)
+
+Primera migración del plan de roles ([`docs/17`](17-plan-roles-admin.md) §9, migración A). Solo agrega esquema y RPC: ningún cambio de interfaz ni de Edge Function (esos son los PR siguientes). La migración está aplicada en producción (`20261119000000`, ver el apéndice N).
+
+## N.1 Regla de producto
+
+El administrador de empresa es un `perfiles.rol = 'cliente'` con `sucursal_id` nulo; el usuario de sucursal tiene `sucursal_id`. «Quitar acceso» borra la fila de `perfiles` (falla cerrado) y deja una fila en `accesos_quitados`; reponer la vuelve a crear. El perfil `admin` (equipo Neumet) no gestiona usuarios.
+
+## N.2 Esquema
+
+- `admin_empresa_cliente_id()`: devuelve el `cliente_id` del administrador de empresa vigente, o nulo.
+- `accesos_quitados` (RLS activa, sin políticas y sin grants a `anon` ni `authenticated`): `id`, `cliente_id` (FK con cascada), `user_id`, `email`, `rol`, `sucursal_id`, `clientes_desvinculados`, `quitado_por/at`, `repuesto_por/at`, `bloqueo_auth_aplicado_at`, `bloqueo_auth_levantado_at`. Dos índices (por usuario y por cliente).
+- Orden de bloqueos fijo para evitar deadlocks: filas de `perfiles` primero, la fila más reciente de `accesos_quitados` después.
+
+## N.3 RPC (`SECURITY DEFINER`, `search_path` vacío, 42501 uniforme)
+
+| RPC | Quién | Resultado |
+|---|---|---|
+| `usuarios_empresa_listar(p_cliente_id)` | administrador de empresa; equipo Neumet (con `p_cliente_id`), solo lectura | `user_id, email, alcance, sucursal_id, sucursal_nombre, estado` (`vigente`/`quitado`), `desde`, `acceso_id`, `bloqueo_auth_pendiente` |
+| `usuario_empresa_quitar_acceso(p_user_id, p_acceso_id default null)` | administrador de empresa | `quitado` (baja nueva) o `ya_quitado` (reintento de la baja `p_acceso_id`) |
+| `usuario_empresa_reponer_acceso(p_acceso_id, p_sucursal_id)` | administrador de empresa | `repuesto` o `ya_repuesto` |
+| `accesos_quitados_marcar_auth(p_id, p_marca)` | solo `service_role` | estado `{id, existe, tiene_perfil, escrita, es_la_mas_reciente, ultima_repuesta, ultima_bloqueo_auth_aplicado_at, ultima_bloqueo_auth_levantado_at}`: `id` es el pedido y `ultima_*` describen la fila más reciente del usuario (puede ser otra); con `p_marca` nulo es solo lectura |
+| `vehiculo_corregir_odometro(p_vehiculo_id, p_odometro_km)` | administrador de empresa | corrige el kilometraje hacia abajo, con auditoría |
+| `alerta_configurar(...)` | ampliada a 8 parámetros (se elimina la firma de 3) | conserva la rama de `admin` hasta C2 |
+
+Reglas:
+- No se puede quitar al último administrador de la empresa ni a uno mismo; quitar es idempotente (`ya_quitado`) y reponer también (`ya_repuesto`, incluido un perfil presente reasignado por el equipo Neumet dentro de la misma empresa; de otra empresa es 42501).
+- **Reintento frente a baja nueva**: lo declara quien llama con `p_acceso_id`. Con `p_acceso_id`, es un reintento de esa baja y solo vale si el perfil del usuario sigue ausente y la fila es de este cliente, de ese usuario, la más reciente y sin reponer; con perfil presente (una reposición ganó la carrera) o cualquier otra cosa, 42501 sin tocar Auth ni crear fila. Sin `p_acceso_id`, es una baja nueva y exige perfil del objetivo en este cliente (sin perfil, 42501). Se eliminó la firma de un parámetro.
+- **Empresa dada de baja**: `admin_empresa_cliente_id()` devuelve nulo si `clientes.deleted_at` no es nulo, así que listar, quitar, reponer y corregir kilometraje responden 42501 al administrador de esa empresa.
+- `accesos_quitados_marcar_auth` nunca rechaza (salvo 22004 por `p_id` nulo y 22023 por marca desconocida) y escribe la marca solo si es cierta, bajo `for update` de la fila más reciente. El bucle de convergencia con Auth (PR 3) empieza leyendo con `p_marca` nulo.
+
+## N.4 Auditoría
+
+`audit_row()` rotula `actor_rol` como `admin_empresa` (sucursal nula) o `sucursal`; antes todo era `cliente`. Solo cambian las filas escritas por trigger: las RPC que insertan en `audit_log` por su cuenta (`gestion_sucursales`, `stock_cubiertas`, `calidad_datos`) siguen con `cliente`.
+
+## N.5 Pruebas
+
+- `tests/sql/t_93_admin_empresa.sql`: matriz por rol para cada RPC (administrador de empresa, usuario de sucursal, global, `admin`, sin perfil, `api`, `anon`), acceso directo a `accesos_quitados`, último administrador, JWT vigente de un quitado, vínculo `auth_user_id` en otra empresa, reintento con `p_acceso_id`, empresa dada de baja, auditoría y `alerta_configurar` ampliada. `tests/sql/concurrencia_admin_empresa.sh` incluye el reintento de baja que pierde frente a «reponer» (42501, B queda repuesto, sin fila nueva).
+- `tests/sql/concurrencia_admin_empresa.sh` (lo carga `run.sh`): dos sesiones reales con bloqueos; bajas cruzadas, bajas mutuas, dos reposiciones y reposición contra reintento.
+- `tests/e2e/specs/admin-empresa.mjs`: las mismas RPC por la API real con el JWT de cada rol.
+- `tests/unit/inventario-perfiles.test.mjs`: repite los cuatro `grep` de `docs/17` §2.5 y falla ante una ruta nueva sin revisar (regenerar con `--regenerar` tras clasificarla).
+
+## N.6 Límites
+
+Las Edge Functions que usan estas RPC (`quitar-acceso-usuario`, `reponer-acceso-usuario`, PR 3) no cambian la base: llaman a las RPC con el JWT del llamante y a `accesos_quitados_marcar_auth` con la clave de servicio. Sin panel (PR 4 en adelante), sin cambios en `api-proveedor`, sin migraciones B (uso) ni C1/C2 (recorte de `admin`), sin MFA. Las RPC existentes que insertan en `audit_log` y `vehiculo_registrar_odometro` no cambian.
+
+---
+
+# Apéndice O · Uso mensual por cliente (migración B `20261119500000_uso_cliente_mensual.sql`, F10 PR 6)
+
+## O.1 Regla de producto
+
+Migración B del plan de roles (`20261119500000_uso_cliente_mensual.sql`, docs/17 §5, F10 PR 6): el uso de cada cliente mes a mes se guarda de forma permanente. **No es para facturar** (docs/17 P5). Solo el equipo Neumet lo lee; el administrador de empresa y el resto reciben `42501` (docs/17 §5 dice que las RPC «solo autorizan al equipo Neumet»; abrirlo al administrador de empresa sobre su propio cliente es un cambio de una línea en `uso_clientes_listar`, pero es decisión de producto).
+
+## O.2 Esquema
+
+- Índice `ingesta_log (cliente_id, recibido_at)` para agregar por cliente y mes. `mediciones` no recibe índice nuevo: el cierre usa `mediciones_cliente_fecha_idx (cliente_id, created_at desc)` (migración `20261106020000`), y un tercer B-tree encarecería cada inserción de la tabla más escrita.
+- `uso_cliente_mensual (cliente_id, mes)`, clave primaria compuesta, `mes` = primer día del mes UTC (con `check`). Columnas: `api_llamadas`, `api_por_endpoint` (jsonb `{endpoint: {ok, rechazado, error}}`), `logins`, `mediciones`, `vehiculos_activos`, `dispositivos_activos`, `usuarios`, `ultimo_ingreso_at`, `cerrado_at`. RLS activada, **sin políticas y sin ningún grant** para `anon` ni `authenticated` (los privilegios por defecto de `public` se revocan explícitamente). No hay costos ni precios: no requiere privilegios por columna.
+
+## O.3 Definición de lo que cuenta
+
+Mes calendario en UTC (no se toma la zona de Chile: es una decisión de presentación pendiente).
+- **Recalculables** (salen de `ingesta_log` y `mediciones`; volver a cerrar el mes los reescribe): `api_llamadas` y `api_por_endpoint` cuentan las filas de `ingesta_log` con `cliente_id` del mes **excluyendo `endpoint = 'login'`** (se cuenta aparte; si no, el login se contaría dos veces), `logins` cuenta `endpoint = 'login'` (el PR 5 solo registra los exitosos y desde 2026-11-16, así que los meses anteriores dan 0), `mediciones` cuenta las filas con `cliente_id` del mes. Las filas sin `cliente_id` (401 sin cuenta) no se atribuyen a nadie.
+- **Fotos del primer cierre** (no se pisan al re-cerrar): `vehiculos_activos` (`activo`), `dispositivos_activos` (activos y con alguna medición en el mes), `usuarios` (perfiles `cliente`, no `api`) y `ultimo_ingreso_at` (máximo de `auth.users.last_sign_in_at` de esos usuarios, a la fecha del cierre; solo lo lee la función de cierre).
+- Clientes incluidos: los creados antes del fin del mes y no dados de baja antes de su inicio.
+
+## O.4 Funciones
+
+- `uso_cerrar_mes(p_mes date default null) returns integer` (`SECURITY DEFINER`, `search_path` vacío): `p_mes` nulo = mes anterior; rechaza el mes en curso o futuro (`22023`); bloqueo consultivo (advisory lock) para no solaparse; `insert ... on conflict do update` solo de las columnas recalculables, por lo que es **idempotente y reejecutable**. `revoke` a `public`, `anon` y `authenticated`; `execute` solo a `service_role` (y el rol dueño, que es el que usa pg_cron). **No se programa en la migración** (runbook §3.2.1).
+- `uso_clientes_listar(p_desde, p_hasta, p_cliente_id) returns table(...)` (`SECURITY DEFINER`): `is_admin()` o `42501`; con nombre del cliente, ordenado por mes descendente. `execute` solo a `authenticated` (el `42501` interno cubre a quien no es `admin`).
+
+## O.5 Pruebas
+
+- `tests/sql/t_94_uso_cliente_mensual.sql`: conteos (sin login, por endpoint y estado, bordes de mes, filas sin cliente), idempotencia y fotos que no se pisan, mes en curso y futuro, y la matriz por rol (equipo Neumet, administrador de empresa, usuario de sucursal, `api`, sin perfil, `anon`, servicio) para cerrar, leer por RPC y acceso directo a la tabla.
+- `tests/e2e/specs/uso-cliente.mjs`: las RPC y la tabla por la API real con el JWT de cada rol.
+- `tests/sql/00_stub_auth.sql` suma `auth.users.last_sign_in_at` (existe en Supabase real).
+
+## O.6 Límites
+
+La pantalla «Uso» (isla Svelte, solo `admin`, meses calendario UTC, solo meses cerrados) consume `uso_clientes_listar`; no llama a `uso_cerrar_mes`. Sin programar el cierre y sin retención de `ingesta_log` (docs/17 §5, propuesta de 13 meses): ambos son pasos operativos posteriores. Sin umbrales ni reglas de facturación.
+
+---
+
+# Apéndice P · RPC del precio mensual (migración C1 del plan de roles)
+
+## P.1 Regla de producto
+
+`clientes.precio_mensual` es un dato interno de Neumet (docs/17 P2). Antes de C2 lo leía y escribía Balance directo sobre `clientes`, y la política `clientes_self_select` dejaba leer la fila propia a un usuario global o de sucursal; Balance usa las RPC desde el PR 9b y C2 cerró ese acceso. La migración C1 (`20261120000000_precio_mensual_rpc.sql`, F10 PR 8) crea el camino definitivo, por RPC y solo para el equipo Neumet, **sin quitar nada** (el front vigente de entonces siguió funcionando). Cerrar el acceso directo es la migración C2 (apéndice Q), que se aplicó cuando Balance ya usaba estas RPC (PR 9b).
+
+## P.2 Funciones
+
+- `cliente_precios_mensuales()` devuelve `(cliente_id, precio_mensual)` de todos los clientes. Solo `is_admin()`; el resto recibe `42501`.
+- `cliente_precio_mensual_fijar(p_cliente_id, p_precio)` fija el precio y devuelve el valor guardado (`numeric(12,2)`, redondeado). Solo `is_admin()`. Errores: `22023` si el precio es nulo, negativo o, una vez redondeado a 2 decimales, igual o mayor a 10^10; `P0002` si el cliente no existe.
+- Ambas son `SECURITY DEFINER` con `search_path` vacío, sin `execute` para `public` ni `anon`. El `UPDATE` dispara `trg_audit_clientes`, así que cada cambio queda en `audit_log` con el actor.
+
+## P.3 Pruebas
+
+- `tests/sql/t_95_precio_mensual_rpc.sql`: contrato (definer, `search_path`, privilegios), equipo Neumet (lectura, escritura, redondeo, auditoría, errores) y `42501` para administrador de empresa, usuario de sucursal, `api`, sin perfil y `anon`; comprueba además que authenticated conserva `select` y `update` de la columna (retrocompatible).
+- `tests/e2e/specs/precio-mensual.mjs`: las RPC por la API real con el JWT de cada rol, y Balance en el panel real (lee por RPC, fija con Enter, muestra los errores `22023`, se relee de la base, el administrador de empresa no ve la pantalla) con la aserción de que ninguna petición toca `clientes.precio_mensual` directo (PR 9b).
+
+## P.4 Límites
+
+No cambia privilegios ni políticas: los cerró C2 (apéndice Q, ya aplicada), que retiró el privilegio de la columna `precio_mensual`; desde entonces solo estas RPC la leen y la escriben. Balance las usa desde el PR 9b (solo front).
+
+---
+
+# Apéndice Q · Cierre de escrituras del equipo Neumet (migración C2 del plan de roles)
+
+Migración `20261120500000_cerrar_escrituras_neumet.sql` (F10 PR 11, docs/17 §4.1 y §4.3). Idempotente, sin `begin/commit`. El perfil `admin` (equipo Neumet, `is_admin()`) pasa a solo lectura sobre los datos de los clientes.
+
+## Q.1 Qué cambia
+
+- **RPC:** se quita la rama de `admin` de las 26 RPC de escritura de docs/17 §4.1 y de sus siete helpers de autorización (`neumatico_autorizar_vehiculo`, `sucursal_autorizar_gestion`, `sucursal_autorizar_por_id`, `stock_cubierta_autorizar_por_id`, `recauchutado_autorizar`, `medicion_autorizar`, `alerta_cargar`). El equipo Neumet recibe `42501` de forma uniforme, también con ids inexistentes (antes `P0002` o `22004`).
+- **Políticas:** `*_admin_all` pasa a `*_admin_select` (`FOR SELECT`, `is_admin()`) en `clientes`, `neumaticos`, `eventos_neumatico`, `perfiles`, `stock_neumaticos`, `sucursales` y `vehiculos`. Se agrega `clientes_admin_update` (`FOR UPDATE`).
+- **Privilegios:** `revoke insert, update, delete, truncate` de `authenticated` sobre esas siete tablas y sobre todas las vistas, vistas materializadas y tablas foráneas de `public` (también de `anon`).
+- **`clientes`:** `authenticated` pierde `select` y `update` de tabla; recibe `select` de todas las columnas salvo `precio_mensual` y `update (nombre)`. `auth_user_id` tampoco se escribe por la API: la reasignación de la cuenta dueña de un cliente ya no se hace desde el panel ni por API (si hiciera falta, se desarrollará una acción específica y auditada; mientras tanto, a mano desde Supabase). `precio_mensual` solo se lee y escribe por las RPC de C1 (apéndice P).
+- **Se conservan:** `dispositivos_admin_all`, `gastos_admin_all`, `asignar_dispositivo_a_cliente`, `cliente_eliminar_suave` y el camino de la Edge Function `crear-cliente` (clave de servicio).
+
+## Q.2 Consecuencias
+
+- Un `UPDATE`/`DELETE` directo sin privilegio da `42501` (antes afectaba 0 filas).
+- Una medición sin cliente (dispositivo sin asignar) ya no se puede invalidar ni revalidar: solo lo hacía el equipo Neumet. Salida: asignar el dispositivo a un cliente con `asignar_dispositivo_a_cliente` (el admin la conserva) y que la invalide el administrador de empresa.
+- `select=*` sobre `clientes` da `42501` (incluye `precio_mensual`): hay que pedir columnas. **Regla de revisión:** en el front, `select('*')` sobre `clientes` (también con `.update(...).select()` sin columnas) falla con `42501` para todos los roles por los privilegios por columna; revisar que cada lectura de `clientes` nombre sus columnas.
+
+## Q.3 Comentario desactualizado en la migración
+
+El comentario de `20261120500000_cerrar_escrituras_neumet.sql:765` dice que con solo `FOR SELECT` el `UPDATE` de `clientes.nombre` y `auth_user_id` afectaría 0 filas; tras el ajuste de la ronda 1 de C2 `auth_user_id` ya no se escribe (privilegio por columna solo sobre `nombre`). No se edita porque la migración ya está aplicada (regla: nunca se modifica una migración aplicada). Vale lo de esta sección Q.1.
+
+## Q.4 Pruebas
+
+- `tests/sql/t_96_cerrar_escrituras_neumet.sql`: catálogo (privilegios, políticas, grupos de funciones; una guarda falla si aparece una función `SECURITY DEFINER` ejecutable sin clasificar), matriz por rol generada desde `pg_proc`, lo que el admin conserva, escrituras directas denegadas y columnas de `clientes` por rol. Las pruebas `t_10` a `t_95` se adaptaron: el actor es el cliente global y el admin recibe `42501`.
+- `tests/e2e/specs/cerrar-escrituras-neumet.mjs`: PostgREST real con el JWT de cada rol.
+
+---
+
+# Apéndice R · La API crea el vehículo y sus neumáticos (migración `20261121000000_api_crea_vehiculo.sql`)
+
+## R.1 Qué cambia
+
+`public.api_guardar_montaje` (SECURITY DEFINER, `search_path` vacío, solo `service_role`; misma firma) ya no responde `no_encontrado` a una patente inexistente del cliente cuando hay datos para crearla: crea el vehículo, sus neumáticos y las mediciones en la misma transacción. Comportamiento y respuesta: docs/07, apéndice B («Alta de vehículo»).
+
+## R.2 Decisiones del dueño
+
+1. `tipo_ruedas` se deduce de las posiciones: 1..10 más auxilio 99 = 10; cualquier 11..16 = 16. Fuera de 1..99 sigue siendo 400.
+2. Neumáticos sin marca, modelo, precio ni fecha de compra, con `idneumatico = 'API-<vehiculo_id>-P<posicion>'`. Un auxilio con los cuatro `null` no se crea.
+3. Protección siempre activa para todas las cuentas `api` (sin bandera por cuenta).
+4. Sucursal: las cuentas `api` no pueden tener sucursal (`perfiles_sucursal_rol_ck`), así que el vehículo queda con `sucursal_id` nulo y lo ve el perfil global. No se agregó ninguna columna.
+
+## R.3 Reglas que se conservan
+
+- `normalizar_patente`; unicidad `vehiculos_cliente_patente_norm_uk (cliente_id, patente_norm)`: una patente de otro cliente no se revela y no impide el alta propia.
+- Concurrencia: `pg_advisory_xact_lock` por cliente y patente más `insert ... on conflict do nothing`; savepoint por posición; idempotencia por `api_idempotencia` (el replay no crea).
+- Lecturas inválidas no crean vehículo ni neumático; si ninguna posición es válida no se crea nada (o se borra el vehículo recién insertado si ninguna se pudo guardar).
+- `ingesta_log` registra el alta (`motivo = 'vehiculo_creado'`, `payload_resumen.vehiculo_creado` y `neumaticos_creados`, sin payload). `v_salud` y el uso mensual (`api_llamadas`, `mediciones`) no cambian.
+
+## R.4 Límites
+
+Una patente mal escrita crea un vehículo huérfano (acotado por el límite de 120 requests/min). Hoy no hay forma de archivarlo desde el panel (ninguna RPC ni vista pone `vehiculos.activo = false` y `authenticated` no tiene UPDATE sobre `vehiculos`): el equipo Neumet solo puede darlo de baja con SQL manual, y mientras tanto suma a `vehiculos_activos` de `uso_cliente_mensual` y al KPI «Vehículos activos» (riesgo asumido); las posiciones 17..98 no se crean; en un vehículo existente las posiciones nuevas siguen respondiendo `posicion`; el tipo de ruedas puede quedar mal deducido si la primera request es parcial.
+
+## R.5 Pruebas
+
+- `tests/sql/t_97_api_crea_vehiculo.sql` (alta, tipo 10 y 16, auxilio, mixtos, ninguna válida, cliente B no toca a A, idempotencia, privilegios) y `tests/sql/concurrencia_api_alta.sh` (dos sesiones reales, un solo vehículo). `t_58` se adaptó: una medición válida sobre una patente inexistente ya crea.
+- `tests/e2e/specs/api-crea-vehiculo.mjs`: RPC por PostgREST real con el JWT de cada rol.
+- `supabase/functions/api-proveedor/handler_test.ts`: forma de la respuesta, log y replay.
+
+---
+
+# Apéndice S · Distribución de neumáticos del vehículo (migración `20261122000000_distribucion_vehiculo.sql`)
+
+## S.1 Qué cambia
+
+- `vehiculos.distribucion text` (nulo): código del catálogo (`4x2`, `6x2`, `6x4`, `8x2`, `8x4`) con `check` `vehiculos_distribucion_ck`. Nulo = sin definir (los vehículos existentes y los que crea la API sin informarla). Define qué neumático físico es cada posición; ver docs/07, apéndice B («Distribución del vehículo»).
+- `public.distribucion_ruedas(text) → smallint` (inmutable, `search_path` vacío): ruedas de una distribución (6, 8, 10, 10, 12) o nulo si el código no es del catálogo. Es la única fuente del catálogo en la base y la usa el `check`; ampliar el catálogo es redefinirla.
+- `vehiculo_crear` recibe `p_distribucion` (al final, `default null`: las llamadas existentes no cambian). Con distribución, `tipo_ruedas` se **deriva** (hasta 10 ruedas = 10; más = 16) y `p_tipo_ruedas` se ignora; un código fuera del catálogo da `23514`. Sin ella, valida el tipo como antes.
+- `api_obtener_montaje` devuelve `distribucion` (`''` si no está definida).
+- `api_guardar_montaje` recibe `p_distribucion` (opcional): alta con la distribución, adopción en un vehículo sin ella (si su `tipo_ruedas` coincide) y, si el vehículo ya tiene otra o la adopción es incompatible, ninguna posición se guarda (motivo `distribucion`). Un código ajeno al catálogo en una llamada directa da `22023` (el handler ya lo rechaza con 400).
+- Las firmas anteriores de `vehiculo_crear` y `api_guardar_montaje` se eliminan (`drop function if exists`): con ambas, una llamada sin el parámetro nuevo sería ambigua. Los permisos se vuelven a declarar (`vehiculo_crear`: `authenticated`; `api_guardar_montaje` y `api_obtener_montaje`: solo `service_role`).
+
+## S.2 Decisiones
+
+1. **Catálogo cerrado con `check`**, no tabla: son cinco filas que cambian con una migración, no con datos; una tabla pediría RLS, políticas por rol y pruebas por rol sin ganar nada. La función es la fuente y el panel y la API guardan copias comprobadas por `tests/unit/distribucion.test.mjs`.
+2. **Un conflicto no se guarda**, no se ignora: las posiciones significan neumáticos distintos según la distribución y guardarlas sería asignar lecturas al neumático equivocado.
+3. **La distribución entra al hash de idempotencia solo si viene**: sin ella el hash es el de siempre.
+4. **`obtener_montaje` devuelve `''`, no `null`**, igual que el resto de los textos ausentes del contrato.
+5. **`tipo_ruedas` se conserva** (no nulo, 10 o 16): el panel lo usa para el diagrama y los nombres de posición. Con distribución se deriva de ella para que no se contradigan.
+
+## S.3 Compatibilidad y orden de despliegue
+
+Migración aplicada y verificada → recién entonces la función `api-proveedor` (envía `p_distribucion` solo cuando la app la informa, así que una función vieja o nueva funciona contra la base nueva) y el front. Requiere `20261121000000` (el cuerpo de `api_guardar_montaje` parte de esa versión). Sin riesgo sobre datos: columna nueva nula, sin backfill; `lock_timeout` de 5 s.
+
+## S.4 Límites
+
+El catálogo no cubre 2, 4, 14, 16 y 18 ruedas (esos vehículos se crean como «Otra distribución», sin definir). El diagrama del detalle y los nombres de posición del panel salen de la distribución cuando el vehículo la tiene y de `tipo_ruedas` si no; el panel edita la distribución y el servicio de un vehículo ya creado con «Distribución y servicio» (apéndices X y AB). La app móvil no la usa todavía.
+
+## S.5 Pruebas
+
+- `tests/sql/t_98_distribucion_vehiculo.sql`: catálogo, `check`, `vehiculo_crear` (derivación del tipo, código inválido, rechazos), `api_obtener_montaje`, `api_guardar_montaje` (alta, rango por distribución, adopción, conflicto, idempotencia, privilegios). `t_58` pasa a esperar `distribucion` entre las claves de `obtener_montaje`.
+- `supabase/functions/api-proveedor/handler_test.ts`: opcional, normalización, 400, hash, 409, forma de la respuesta y `obtener`.
+- `tests/unit/distribucion.test.mjs` y `tests/unit/sucursales.test.mjs`: catálogo, validación del alta y coincidencia de las tres copias.
+- `tests/smoke/seccionales.flow.js` (modo `cliente`): el diálogo «Agregar vehículo» exige distribución y envía los argumentos correctos.
+
+---
+
+# Apéndice T · Cinco categorías de desgaste y alerta de desgaste límite (`20261123000000_categorias_desgaste.sql`)
+
+Migración idempotente, sin `begin/commit`. Requiere `20261122000000_distribucion_vehiculo.sql` y `20261118500000_alerta_critica.sql`. **No está aplicada en producción**: la aplica el director tras la compuerta de calidad.
+
+## T.1 Qué cambia
+
+### Categorías visibles
+
+El panel y las vistas pasan a mostrar cinco categorías, calculadas a partir de los umbrales históricos que no se renombran:
+
+| Rango de `promedio` (mm) | Estado (`v_estado_neumaticos.estado`) | Etiqueta para el operario |
+|---|---|---|
+| `>= umbral_bajo_mm` | `nuevo` | Buen estado (antes «Nuevo») |
+| `>= umbral_critico_mm` | `poco_desgaste` | Poco desgaste |
+| `>= umbral_retiro_mm` | `mayor_desgaste` | Mayor desgaste |
+| `< umbral_retiro_mm` | `desgaste_limite` | Desgaste límite |
+| sin promedio | `desconocido` | Sin datos (antes «Desconocido») |
+
+Valores por defecto: `umbral_bajo_mm = 8`, `umbral_critico_mm = 5`, `umbral_retiro_mm = 3`.
+
+### Alerta única
+
+- El tipo de alerta pasa de `critico` a `limite` (`public.alertas.tipo`).
+- Se dispara cuando `promedio < umbral_retiro_mm`.
+- Se resuelve cuando `promedio >= umbral_retiro_mm + alerta_histeresis_mm` (histéresis por cliente, 0,5 mm por defecto).
+- Los demás indicadores («poco desgaste», «mayor desgaste», desgaste irregular, sin medir) no tienen estado de alerta: se muestran en la ficha, el diagrama y «Requieren atención» de Inicio.
+
+### Vistas afectadas
+
+- `v_estado_neumaticos`: columna `estado` con los cinco valores; sigue exponiendo `semanas_hasta_critico` y `semanas_hasta_retiro`.
+- `v_alertas`: solo genera filas de tipo `limite`, con mensaje «Desgaste límite: X mm (umbral Y mm)».
+- `v_resumen_flota_cliente`: conserva los nombres históricos `n_ok`, `n_bajo`, `n_critico`, `n_sin_datos` y agrega `n_mayor_desgaste`, con el mapeo semántico documentado en T.2.
+- `alerta_sincronizar` evalúa sobre `umbral_retiro_mm` y aplica la histéresis.
+- El trigger de reevaluación de `clientes` también escucha cambios en `umbral_retiro_mm`.
+
+## T.2 Mapeo de columnas históricas
+
+`v_resumen_flota_cliente` no se renombra para no romper reportes ni integraciones existentes:
+
+| Columna SQL | Significado nuevo |
+|---|---|
+| `n_ok` | neumáticos `nuevo` |
+| `n_bajo` | neumáticos `poco_desgaste` |
+| `n_mayor_desgaste` | neumáticos `mayor_desgaste` |
+| `n_critico` | neumáticos `desgaste_limite` |
+| `n_sin_datos` | neumáticos `desconocido` |
+
+El dominio del panel (`assets/js/domain/umbrales.js`, `assets/js/domain/flota.js`) y los tests traducen estos nombres.
+
+## T.3 Panel
+
+- Inicio muestra cinco cifras y la barra segmentada en el orden: buen estado, poco desgaste, mayor desgaste, desgaste límite, sin datos (los valores de la base no cambian, solo el texto; ver docs/14 §3).
+- Flota filtra por los cinco estados y sus KPIs reflejan vehículos en desgaste límite, mayor desgaste, sin medir y alertas activas.
+- El diagrama del vehículo y los chips usan cuatro niveles visuales (`neutral`/`ok`/`warn`/`crit`) y el texto completo de cada categoría.
+- El selector de estados en Flota, los contadores de Mediciones y los textos de Alertas, Ficha y Empresa > Umbrales pasan a las nuevas etiquetas.
+
+## T.4 Seed de demo
+
+`supabase/seed/demo.sql` se ajustó para que `DEMO006` posición 2 tenga un promedio de 2,5 mm (`desgaste_límite`), usado por el e2e de cambio de neumático.
+
+## T.5 Pruebas
+
+- SQL: `tests/sql/t_92_alerta_limite.sql` (apertura, resolución con histéresis, rotación, cambio de neumático, aislamiento por rol), `tests/sql/run.sh` (idempotencia, dos aplicaciones).
+- Unitarias: `tests/unit/desgaste.test.mjs`, `tests/unit/inicio.test.mjs`, `tests/unit/flota.test.mjs`.
+- Smoke: `tests/smoke/run.sh` en modos `admin`, `cliente`, `flota`, `detalle`, `detalle-admin`, `montar`, `empresa`, `empresa-sucursal`, `empresa-admin`, `sinperfil`.
+- E2E: `tests/e2e/specs/mediciones-neumatico.mjs`, `alertas-dispositivos.mjs`, `recorrido.mjs`, `taller.mjs`, `stock-cubiertas.mjs`, `inicio.mjs`, `buscador.mjs`, `detalle.mjs`, `aislamiento.mjs`.
+- Visual: `tests/visual/run.sh` escenas que incluyan Inicio, Flota, detalle y Alertas.
+
+## T.6 Compatibilidad y orden de despliegue
+
+Migración aplicada y verificada → recién entonces el front. No hay cambios de Edge Functions. Los nombres internos (`umbral_bajo_mm`, `umbral_critico_mm`, `umbral_retiro_mm`, `alerta_histeresis_mm`) se conservan; solo cambian los textos y el significado de la alerta.
+
+# Apéndice U · Eliminar vehículo (`20261124000000_vehiculo_eliminar.sql`)
+
+Migración idempotente, sin `begin/commit`. **No está aplicada en producción**: la aplica el director tras la compuerta de calidad. Orden de despliegue: migración aplicada y verificada → recién entonces se fusiona el front (el botón «Eliminar vehículo» llama a una RPC que antes no existe).
+
+## U.1 Decisión: baja lógica, no `DELETE`
+
+Un `DELETE` físico se descartó: `eventos_neumatico.vehiculo_id` es `RESTRICT` (bloquearía el borrado de cualquier vehículo con historial) y arrastraría mediciones, alertas y costos que el cliente puede necesitar para el costo por km de sus cubiertas. En su lugar el vehículo se marca como eliminado y deja de verse; su historial (mediciones, eventos, alertas) se conserva como auditoría, con la visibilidad que detalla U.2.
+
+Columnas nuevas en `vehiculos` (`add column if not exists`):
+
+| Columna | Qué guarda |
+|---|---|
+| `deleted_at` | Momento de la eliminación; no nulo = eliminado |
+| `deleted_by` | Usuario que eliminó (`auth.uid()`) |
+| `patente_baja`, `numero_baja` | Patente y número originales |
+
+Al eliminar, `patente` y `numero` pasan a `NULL` (los índices únicos parciales quedan libres: la patente se puede volver a registrar, incluida por la API de proveedor), `activo = false` y `sucursal_id = NULL` (borrar la sucursal después no queda bloqueado).
+
+## U.2 Visibilidad
+
+Las políticas `vehiculos_cliente_select` y `vehiculos_admin_select` agregan `deleted_at is null`; como las vistas son `security_invoker`, el vehículo eliminado deja de verse para todos los roles, incluido el equipo Neumet. Los helpers `neumatico_autorizar_vehiculo` y `vehiculo_corregir_odometro` lo tratan como inexistente. No se filtra cada tabla del historial: queda como auditoría. Qué se ve y para quién:
+
+| Dato del vehículo eliminado | Perfil global de la empresa | Perfil de sucursal | Equipo Neumet |
+|---|---|---|---|
+| El vehículo | no | no | no |
+| Neumáticos dados de baja con él (conservan `vehiculo_id`) | no (su política los une a `vehiculos`) | no | sí: la fila, sus mediciones y sus eventos (política `is_admin` sin unión) |
+| Precio, costos y km de esos neumáticos | no | no | no: `neumaticos_precios`, `costo_cubierta_items`, `costo_vida_items` y `km_tramos_cubierta` los descartan |
+| Neumáticos que volvieron al stock | sí, en el stock, con su historial | según su política de stock | sí |
+| Mediciones, eventos y alertas del vehículo | sí (historial de auditoría) | no (su política los une a `vehiculos`) | sí |
+
+Los neumáticos aparcados en «reparación» en el vehículo (retirados a reparación sin salir de él) cuentan como neumáticos del vehículo: con destino `stock` pasan a `almacenado` y con destino `baja`, a `baja`. Los que ya estaban en `baja` no se tocan.
+
+## U.3 RPC `vehiculo_eliminar(p_vehiculo_id bigint, p_destino_neumaticos text default null) returns jsonb`
+
+`SECURITY DEFINER`, `search_path` vacío, `execute` solo para `authenticated`. Autoriza únicamente al **administrador de empresa** (`admin_empresa_cliente_id()`): equipo Neumet, usuario de sucursal, otra empresa, sin perfil, `api` y anónimo reciben `42501` (uniforme, también para un vehículo ajeno o inexistente).
+
+| Situación | Resultado |
+|---|---|
+| Id nulo | `22004` |
+| Destino distinto de `stock` o `baja` | `22023` |
+| Vehículo ya eliminado (reintento, otra pestaña) | `P0002`, sin duplicar eventos |
+| Con neumáticos y sin destino | `22023` |
+| Destino `stock` con algún neumático sin número de quema | `22023` (la quema identifica la cubierta física; hay que darlo de baja o completar la quema) |
+| Neumático con recauchutado activo | `55000` (la guarda existente), sin cambios parciales |
+
+Bloquea la fila del vehículo (`for update`) y los neumáticos (`order by id for update`) ANTES de contarlos, así dos eliminaciones simultáneas se serializan (la segunda responde `P0002`) y un `recauchutado_enviar` concurrente no cambia el conjunto entre el conteo y la actualización. Neumáticos con `estado = 'baja'` no se tocan ni se cuentan.
+
+- **`stock`**: `vehiculo_id = NULL`, `posicion = NULL`, `auxilio = false`, `estado = 'almacenado'`, `sucursal_id` = la del vehículo; evento `desmontaje` con `sucursal_destino_id` y nota «Vehículo eliminado · vuelve al stock».
+- **`baja`**: `estado = 'baja'`, `fecha_baja = current_date`, `motivo_baja = 'Baja del vehículo'`; evento `baja`.
+- Devuelve `{vehiculo_id, neumaticos, destino}` (`destino` nulo si no había neumáticos).
+
+## U.4 Panel
+
+Botón «Eliminar vehículo» en la cabecera del detalle, solo para el administrador de empresa (la base lo hace cumplir; el botón es comodidad). El diálogo cuenta los neumáticos y pide elegir «Enviar los N neumáticos al stock, conservan su historial» o «Dar de baja los N neumáticos, dejan de verse en Neumáticos» (singular con un solo neumático: «deja», «conserva»); «Baja» nunca viene preelegida, y el stock se deshabilita con aviso si hay neumáticos sin quema. Sin neumáticos es una confirmación simple con el foco en «Eliminar vehículo» (Enter confirma); con neumáticos el foco inicial cae en la opción elegida (o en «Cancelar» si no hay ninguna) y Enter confirma solo si ya hay destino. Al cerrar, el foco vuelve al botón que abrió el diálogo. Tras eliminar siempre se invalida el catálogo de la búsqueda global. Estado de carga, bloqueo de doble envío, errores traducidos y espera máxima de 20 s sin reintento (la eliminación pudo aplicarse: se vuelve a la lista). Clics desde el detalle (tarea nueva, no existía): 2 sin neumáticos o con neumáticos al stock (abrir el diálogo y confirmar; Enter confirma), 3 para dar de baja (más elegir «Dar de baja»).
+
+## U.5 Pruebas
+
+- SQL: `t_99_vehiculo_eliminar.sql` (roles denegados, validaciones, stock, baja, sin neumáticos, reintento, visibilidad incluida la de las funciones de precios, costos y km, privilegio de `anon`, reutilización de patente, sucursal, recauchutado) y `concurrencia_vehiculo_eliminar.sh` (dos sesiones). `t_96` suma la función al catálogo de `SECURITY DEFINER`.
+- Unitarias: `tests/unit/vehiculo-eliminar.test.mjs`. Smoke: `montar` (diálogo con y sin neumáticos, foco al cerrar, error, doble envío), `montar-sucursal` y `detalle-admin` (el botón no aparece). e2e: `specs/eliminar-vehiculo.mjs`.
+
+# Apéndice V · Baja sin vehículo (`20261125000000_baja_sin_vehiculo.sql`)
+
+Permite guardar neumáticos dados de baja sin vehículo (descartes de una carga inicial, issue #137). Sin tablas nuevas.
+
+- **`neumaticos_stock_ck`**: sin vehículo, el estado es `almacenado` (stock, como antes) **o** `baja` con `fecha_baja` y `motivo_baja` (no vacío). Sin auxilio y sin posición en ambos casos; el resto de las reglas no cambia.
+- **No es stock**: `neumaticos_precios(p_solo_stock := true)` solo devuelve `almacenado`. El panel filtra `estado = 'almacenado'` en Stock (`views/stock.js`), montar, cambio de neumático y la búsqueda global. La RLS de lectura (`neumaticos_stock_cliente_select`) no cambia: el perfil global del cliente sigue pudiendo leer sus bajas por la API, y los costos de una baja siguen autorizados como los de cualquier cubierta del cliente. No hay vista «Dadas de baja» todavía.
+- **Pruebas**: `t_100_baja_sin_vehiculo.sql` (el check rechaza baja sin fecha o motivo y montado sin vehículo; el precio de la baja no entra al stock) y `importar_carga_inicial.sh` (la carga completa usa esta restricción).
+
+# Apéndice W · El auxilio no cuenta como advertencia (`20261125500000_auxilio_sin_alerta.sql`)
+
+Migración idempotente, sin `begin/commit`. **No está aplicada en producción**: la aplica el director tras la compuerta de calidad. Orden: migración aplicada y verificada, luego fusionar el front.
+
+## W.1 Regla
+
+La rueda de auxilio casi siempre tiene poca vida útil: su mayor desgaste y su desgaste límite no son advertencia. Es auxilio **la rueda que está en la posición 99**: la posición manda y el indicador `neumaticos.auxilio` no es confiable (`v_estado_neumaticos` no lo expone y antes `neumatico_rotar` no lo mantenía). Se sigue mostrando con su estado y su medición (`v_estado_neumaticos` no cambia) y sigue en el total de neumáticos.
+
+## W.2 Qué cambia
+
+| Objeto | Cambio |
+|---|---|
+| `alerta_sincronizar` | Un neumático en la posición 99 no abre alerta y sus alertas abiertas se resuelven con `resuelta_motivo = 'sin_datos'`. Al salir de 99 el trigger de `neumaticos` (que ya mira `posicion`) lo reevalúa y abre alerta si sigue en límite |
+| `v_alertas` | Excluye las alertas de una rueda que está hoy en la posición 99: no figuran en la lista ni en los conteos de alertas del inicio y la flota |
+| `neumatico_rotar` | Mantiene `auxilio = (posicion = 99)` y ya no aparca en 99 durante el intercambio (usa la más alta libre bajo 99; 99 solo si no hay otra), para no cerrar un instante la alerta de una rueda de ruta |
+| Datos | `update` idempotente: `auxilio = (posicion = 99)` en los montados (primero libera, luego asigna, por el índice de un auxilio por vehículo) |
+| `v_resumen_flota_cliente` | Mismas columnas; el auxilio en mayor desgaste o límite se cuenta como poco desgaste (`n_bajo`) y sigue en `n_neumaticos_con_datos` |
+
+Alertas existentes: se resuelven (no se borra nada). El paso final reevalúa todos los clientes.
+
+## W.3 Front
+
+`assets/js/domain/auxilio.js` (`esAuxilio`, `estadoContable`) aplica la misma regla en flota, inicio, ficha de cliente (`seccional`), reportes y detalle del vehículo (chips y semáforo). El diagrama y el detalle de la rueda no cambian.
+
+## W.4 Pruebas
+
+SQL `t_101_auxilio_sin_alerta.sql`; unitaria `tests/unit/auxilio.test.mjs`.
+
+# Apéndice X · Cambiar la distribución de un vehículo (`20261125600000_vehiculo_cambiar_distribucion.sql`)
+
+Corrige la distribución de ruedas de un vehículo existente (p. ej. tras una carga inicial) sin eliminarlo y crearlo de nuevo.
+
+### X.1 RPC `vehiculo_cambiar_distribucion(p_vehiculo_id bigint, p_distribucion text, p_tipo_ruedas smallint default null) returns jsonb`
+- `SECURITY DEFINER`, `search_path` vacío. Autoriza con `neumatico_autorizar_vehiculo`: administrador de empresa o usuario de la sucursal del vehículo. El equipo Neumet (solo lectura), `api`, sin perfil, anónimo y otra empresa reciben `42501`.
+- `p_distribucion`: un código del catálogo (`4x2`, `6x2`, `6x4`, `8x2`, `8x4`; `tipo_ruedas` se deriva: hasta 10 ruedas, 10; si no, 16) u `otra` (la distribución queda `NULL` y `p_tipo_ruedas` 10 o 16 es obligatorio).
+- Rechaza (`23514`, en español, con las posiciones) una distribución con menos ruedas que las posiciones con neumático no dado de baja; el auxilio (99) no cuenta. Los neumáticos no se tocan.
+- Devuelve `{vehiculo_id, distribucion, tipo_ruedas, anterior}`. La base no audita cambios de vehículo, así que no deja evento.
+
+### X.2 Panel
+- Detalle del coche: botón «Distribución y servicio» (quien puede operar) y diálogo con las mismas opciones que «Agregar vehículo», más el campo Servicio («Sin definir», «Camión», «Bus»; lo guarda `vehiculo_fijar_servicio`, apéndice AB). Tres clics (abrir, elegir, guardar; Enter guarda).
+- El diagrama y los nombres de posición se dibujan según la distribución (`layoutRuedas(posiciones, tipoLayout(veh))`): 6x2 = 8 ruedas (simple, doble, simple), sin ejes de más. Sin distribución o «Otra» se conserva el dibujo por `tipo_ruedas`. Un neumático en una posición fuera de la distribución se dibuja como eje extra.
+
+### X.3 Pruebas
+`tests/sql/t_102_vehiculo_cambiar_distribucion.sql`, unitarias (`distribucion`, `vehiculo-detalle`) y smoke `montar`.
+
+
+# Apéndice Y · Estado y alertas por la huella mínima (`20261126000000_huella_minima.sql`)
+
+Implementa RN-01 y RN-08 (G-01, P0-3): el estado de desgaste, las alertas y los conteos se deciden por `min(mm1, mm2, mm3)`. El promedio sigue expuesto, solo como dato informativo.
+
+### Y.1 Qué cambia
+- `v_estado_neumaticos`: columna nueva `minimo` (al final, para que `create or replace view` no rompa a `v_resumen_flota_cliente` ni a las consultas por nombre). `estado` se decide con `minimo`: `< umbral_retiro_mm` es `desgaste_limite`; `< umbral_critico_mm` es `mayor_desgaste`; `< umbral_bajo_mm` es `poco_desgaste`; si no, `nuevo`. `mm1`, `mm2`, `mm3` y `promedio` no cambian.
+- `alerta_sincronizar`: abre, mantiene, cierra y reabre con `minimo`. `mm_actual`, `mm_minimo` y `mm_apertura` guardan el mínimo, así que el mensaje de `v_alertas` («Desgaste límite: X mm») coincide con la decisión. La histéresis (`alerta_histeresis_mm`) se aplica sobre el mínimo.
+- La regla del auxilio (posición 99, Apéndice W) no cambia. Los umbrales siguen siendo los de `clientes`; no hay umbrales por eje.
+- Mapeo DAC `mm1..mm4` sin cambios. Front: `assets/js/domain/desgaste.js` (`huellaMinima`) es el espejo de `least()`.
+
+### Y.2 Contrato de nulos
+- `minimo` es `NULL` si falta cualquiera de `mm1`, `mm2` o `mm3`. `least()` ignora nulos y daría un mínimo falso, por eso la vista lo fuerza a `NULL`.
+- Sin una huella completa no hay estado: `estado = 'desconocido'` (sin datos) y no se abre ni se mantiene alerta. En la base, `mediciones.mm1..mm3` son `NOT NULL`, así que el caso real es «sin medición» (todas las huellas `NULL` por el `coalesce` de la vista).
+- En el front, `huellaMinima` devuelve `null` si falta una huella o no es un número. Un `0` medido es un valor, no un dato faltante. `Math.min(null, 4)` daría 0; por eso no se usa sin validar.
+
+### Y.3 Compatibilidad y despliegue
+- Sin backfill: no se reescriben mediciones, no se reevalúan clientes y no se tocan alertas existentes. La migración no tiene `update` masivo ni llamada a `alerta_sincronizar` en masa.
+- Riesgo: una alerta abierta antes de esta migración conserva su `mm_actual` (promedio) hasta su próxima sincronización. Esa sincronización ocurre con la siguiente medición de la cubierta, un cambio de umbral del cliente o la acción de sincronizar. Una cubierta con promedio por encima de 3 mm pero mínimo bajo 3 mm puede seguir sin alerta hasta entonces. Se recomienda reevaluar en el piloto, con el dueño, antes de cerrar la migración.
+- Cambio de contrato: `v_estado_neumaticos` pasa de 30 a 31 columnas (`minimo`). Las consultas por nombre no cambian; las que listan todas las columnas en orden, sí.
+- Permisos: sin cambios. `v_estado_neumaticos` sigue con `security_invoker` y `select` para `authenticated`; `alerta_sincronizar` sigue sin ejecución para `public`, `anon` y `authenticated`. No se endurece la RPC de rotación en esta ola (movimientos posteriores).
+- Aplicación: solo con el CLI, con dry-run previo. La migración es idempotente (`create or replace`, `revoke`).
+
+### Y.4 Presentación (panel)
+- Estado, chips, conteos, semáforo de vehículo, «Requieren atención», «Próximos cambios» (mm), mapa de la ficha, gráfico de evolución, tooltip, CSV de reportes, resumen impreso y leyenda de Mediciones usan el mínimo.
+- El promedio aparece con su rótulo «(informativo)» en la tabla de la ficha, en el tooltip del gráfico, en el CSV y en el reporte.
+- Bajo retiro (menos de 3 mm en una huella), la ficha del neumático no ofrece «Rotar» ni elegir destino: muestra «Retirar ya» y los botones «Retirar neumático» y «Cambiar neumático». Sigue siendo un clic por acción. Sin rotación a otro eje (RN-08).
+- Inicio, «Últimas mediciones» (`ultimas_mediciones`): la RPC devuelve el promedio de la visita (`mm_ahora`, `mm_antes`); no trae las tres huellas. El mini vehículo de esa fila sale de `v_estado_neumaticos` (con huellas). Si el vehículo no tiene filas ahí, el fallback solo conoce la posición: sin huellas no hay mínimo ni estado, el mini sale sin color (Sin datos) y el promedio de la visita se muestra rotulado «(informativo)». Ese promedio nunca alimenta `huellaMinima` ni el estado (RN-01).
+- Tabla de la ficha («Última medición»): encabezados «Mínimo» y «Prom.» (a 390 px «Promedio» se partía en dos líneas); el nombre accesible de la última columna es «Promedio» (`aria-label`). La nota «El mínimo decide el estado; el promedio es informativo» va debajo de la tabla.
+- Fuera de alcance de esta ola: la proyección de «semanas hasta el retiro» (tasa, G-04) sigue basada en el promedio en `v_estado_neumaticos` (el panel de rueda del detalle de vehículo ya no la usa: proyecta con la huella mínima, `semanasHasta` de `domain/panel-rueda.js`, ola 5); el indicador «Desgaste alto» de «Últimas mediciones» compara promedios entre visitas (la RPC no trae el mínimo); los colores por huella de la vista de Mediciones son por medición, no por estado. Se documentan como pendientes.
+
+### Y.5 Pruebas
+- SQL: `tests/sql/t_103_huella_minima.sql` (CA-01, CA-08, bordes de 3, 5, 6 y 8 mm, sin medición, histéresis sobre el mínimo). Se registra en `tests/sql/run.sh` y la migración se aplica dos veces. `t_55` y `t_88` se actualizan al nuevo número de columnas.
+- Unitarias: `tests/unit/huella-minima.test.mjs` (paridad con la tabla SQL, nulos, `Math.min(null, 4)`). Las fixtures que solo tenían `promedio` reciben las tres huellas iguales, de modo que su mínimo es el valor esperado.
+- Smoke: `flota`, `detalle`, `admin`, `cliente`. Regresión RN-01 en Inicio: la visita del vehículo 15 (fixture `flota`, sin filas en `v_estado_neumaticos`, promedio 3,67) no pinta ruedas por desgaste y su promedio sale «(informativo)». Mutación de RN-08 (restaurar «Rotar» bajo retiro): el smoke `detalle` falla. E2E y visuales según `docs/11`.
+
+### Y.6 Clics
+- Sin aumento. Retirar una cubierta bajo 3 mm: un clic en «Retirar neumático» (antes también). Rotar a otro eje ya no se ofrece bajo retiro: se quita un camino, no se agrega ninguno.
+
+# Apéndice Z · Auxilio (posición 99): corte de tramos de km y frecuencia (`20261126010000_auxilio_tramos_km.sql`)
+
+Implementa RN-13 y G-13 (sección 4.5 del spec de reglas de negocio): la rueda de auxilio (posición 99) no rueda, así que no suma km, y no figura como sin medir. Sustituye la regla de la rotación del apéndice H.1 («no abre ni cierra tramos»): desde esta migración las rotaciones que entran a la 99 o salen de ella sí cortan y abren tramos.
+
+### Z.1 Regla
+- Un tramo se corta al **entrar a la 99** (rotación de ruta a 99, o desmontaje o baja desde ruta) y se abre otro al **salir a una posición de ruta** (1 a 98: rotación desde 99, o montaje en ruta).
+- Rotación entre dos posiciones de ruta: no corta ni abre. Montaje directo en la 99: no abre tramo. Desmontaje o baja desde la 99: no cierra tramo ni crea km.
+- Se decide por la posición de **cada evento** (`posicion_origen` y `posicion_destino`) y su odómetro, no por el vehículo actual. En un intercambio de `neumatico_rotar`, cada cubierta recibe su evento: la que sale de ruta a la 99 cierra su tramo, la que entra desde la 99 abre el suyo.
+- La 99 no tiene tramo abierto: su tramo actual es 0 km (no rueda, y no es un dato faltante).
+
+### Z.2 Firma y contrato
+- `km_tramos_cubierta(p_neumatico bigint)`: misma firma y columnas (`cerrados`, `cerrados_con_dato`, `km_cerrados`, `montajes_sin_cierre`, `ultimo_montaje`, `ult_odo`, `ult_veh`, `decreciente`). `ultimo_montaje` significa ahora «el último tramo está abierto». `SECURITY DEFINER`, `search_path = ''`, `execute` solo para `authenticated`. Mismo criterio de visibilidad por rol.
+- `v_km_cubierta`: mismas columnas, tipos y orden; `security_invoker = true`; `select` solo para `authenticated`. `v_costo_cubierta` y `cpk` leen de esta vista sin cambios de firma.
+- `v_estado_neumaticos`: mismas columnas que `20261126000000`. Solo cambia `sin_medir`, que es `false` en la posición 99.
+- Sin permisos nuevos ni escrituras nuevas. Un solo auxilio por vehículo: se conserva el índice `neumaticos_un_auxilio_por_vehiculo`.
+
+### Z.3 Nulos y confiabilidad
+- Un tramo sin odómetro en algún extremo, con odómetro decreciente, o sin cierre es **sin dato**: no suma, deja `km_confiable = false` y cuenta en `tramos_sin_dato`. Si todos los tramos son sin dato, `km_en_vehiculos` y `km_totales` son NULL (nunca 0).
+- Cuando hay tramos con y sin dato, `km_totales` suma lo conocido y `km_confiable` queda en `false`. Este contrato no cambia (lo fija el caso C5 de `t_86`).
+- `km_tramo_actual` de una cubierta en ruta sin odómetro (o con odómetro del vehículo menor al del último montaje) es NULL. Se quitó `greatest(..., 0)`: un odómetro decreciente ya no se muestra como 0 km, sino como sin dato con `odometro_anomalo = true`. El caso D1 de `t_86` se actualizó a NULL por eso.
+- `km_tramo_actual` de una cubierta en la 99 es 0 y no depende del odómetro del vehículo.
+
+### Z.4 Sin backfill
+- No hay `update` masivo, no se reescriben eventos, mediciones ni alertas, no se llama a `alerta_sincronizar` en masa y no se reevalúan clientes. Es un cambio de lectura: los km se recalculan al consultar.
+- Riesgo sobre datos históricos: una rotación de ruta a la 99 o desde la 99 registrada **sin odómetro** (eventos anteriores a RN-12) ahora corta o abre un tramo sin dato. Esas cubiertas pasan a `km_confiable = false` y sus totales quedan parciales o NULL. Es lo correcto (no se inventa precisión), pero el panel mostrará más «Sin dato» hasta que se registre el odómetro. No se corrige en esta migración.
+- Riesgo sobre eventos históricos con rotaciones a 99 con odómetro: los km de esas cubiertas bajan respecto de lo mostrado hasta hoy (ya no cuentan el tiempo en el auxilio). Es la corrección buscada, pero cambia cifras ya visibles.
+
+### Z.5 Frecuencia (`sin_medir`)
+- `v_estado_neumaticos.sin_medir` es `false` para la posición 99: no se considera vencido a los 31 días, ni sin ninguna medición. `dias_desde_medicion` se sigue mostrando. No se fijó un plazo propio para el auxilio (no se inventa un plazo de 90 días). Un plazo propio queda como decisión pendiente.
+- `alerta_sincronizar` no usa `sin_medir`, así que no cambia ninguna alerta.
+- `cubiertas_sin_medir(dias?)`, citada en el apéndice de reglas, no existe en las migraciones: no hay que cambiarla aquí.
+
+### Z.6 Pruebas
+- SQL: `tests/sql/t_104_auxilio_tramos_km.sql`. Cubre CA-13 exacto (50.000 con dos tramos de 30.000 y 20.000, sin conteo durante el auxilio y tramo actual en ruta de 10.000), montaje directo y desmontaje en 99 (0 km), segundo auxilio rechazado (RPC con 55000 e índice con 23505), frecuencia (31 días: auxilio no vencido, ruta vencida), odómetro ausente en entrada y salida, rotación con intercambio en ambos sentidos (RPC) y matriz de roles (admin, global, sucursal, otra empresa, api, sin perfil, anon). CPK por vida y por banda con `cpk_por_grupo` (Z.8). `t_86` se actualizó en D1 (tramo sin dato, no 0).
+- Migración aplicada dos veces en `tests/sql/run.sh`.
+- E2E: `tests/e2e/specs/km-cubierta.mjs`, caso del auxilio (CA-13) leído por la API del rol global.
+- Regresión: la prueba falla con la implementación anterior (CA-13 devuelve 100.000 en vez de 50.000) y con dos mutaciones controladas (rotación a 99 que no cierra; `sin_medir` sin excepción del auxilio). Las mutaciones se restauraron con verificación de checksum.
+
+### Z.7 Migración aplicada
+- `20261126010000_auxilio_tramos_km.sql` **aplicada en producción** (confirmada con `supabase migration list --remote`).
+- Depende de `20261126000000_huella_minima.sql`, que ya es la última de `main`.
+
+### Z.8 Clics y CPK por vida
+- Sin cambio de clics. No se modifica la interfaz: el panel muestra los mismos campos (`km_totales`, `km_tramo_actual`, `km_confiable`) con los valores que devuelve la base.
+- CPK por vida (`costo_vida_items`, `v_costo_vida`, `cpk_por_grupo('vida' | 'banda')`): la migración también redefine `costo_vida_items` con el mismo corte de tramos que `km_tramos_cubierta`. Firma, columnas, tipos, permisos y la comprobación de precios (`precios_visibles()`) no cambian; los costos y la asignación de vidas por reencauche no cambian.
+  - Regla: un tramo se abre en la vida en que se montó (montaje en ruta, o salida de la 99 a ruta) y se cierra al desmontar, dar de baja o entrar a la 99. Montaje directo en la 99 y desmontaje desde la 99 no abren ni cierran tramo. Rotaciones entre rutas no cortan. La 99 no suma km ni queda con un tramo abierto.
+  - Nulos: un borde sin odómetro, un odómetro decreciente o un abre sin cierre (salvo el tramo en curso de una cubierta montada en ruta) es «sin dato»: no suma y cuenta en `tramos_sin_dato`. Nunca 0 ni una estimación.
+  - Coherencia: para una cubierta, la suma de `km_recorridos` por vida es `km_en_vehiculos` de `v_km_cubierta` y los km de `v_costo_cubierta` (con `km_previos` en 0). Con CA-13, 50.000 km y CPK 1.000 / 50.000 = 0,02 en las tres vistas.
+  - Prueba: `tests/sql/t_104_auxilio_tramos_km.sql`, sección H (`costo_vida_items`, `v_costo_vida`, `v_costo_cubierta`, CPK, E1 y E2) y `cpk_por_grupo('vida')` y `cpk_por_grupo('banda')` con una cohorte aislada: `fecha_compra` de la cubierta CA-13 en 2020-01-01 y `desde = hasta = 2020-01-01` en cliente 1. La fila esperada es una sola (`n_neumaticos = 1`, `moneda = UYU`, 50.000 km y CPK 0,0200 en la clave «Banda original»). Falla con la versión que solo cambiaba `v_km_cubierta` (obtenido 100.000 y CPK 0,0100 en `cpk_por_grupo('vida')`) y pasa con la redefinición. Mutación controlada (quitar en `costo_vida_items` el cierre al entrar a la 99): H da 20.000 y falla; restaurada con checksum.
+  - Sin backfill: es una lectura. Los CPK por vida de cubiertas con rotaciones a la 99 bajan por lo que se dejó de contar en el auxilio. Es la corrección buscada, pero cambia cifras ya visibles.
+
+# Apéndice AA · Odómetro obligatorio por cliente y motivo de cada movimiento (`20261126020000_odometro_motivos.sql`)
+
+Implementa RN-12 (odómetro obligatorio, en transición) y RN-14 (motivo de cada movimiento), P0-1 y P0-5 de la hoja de ruta (docs/16). Esta migración es la parte de base de datos: el panel y la API se actualizan en la misma rama, en commits aparte, y el orden de despliegue está en AA.7.
+
+### AA.1 Regla
+- Con `clientes.odometro_obligatorio = true`, montar, desmontar, cambiar y rotar sin odómetro responden `22023` con el mensaje «odometro obligatorio: …». Con `clientes.odometro_obligatorio_api = true`, lo mismo para `api_guardar_montaje`. Los dos flags son independientes y valen `false` por defecto.
+- Con el flag en `false`, el km queda «Sin dato»: nunca se estima ni se guarda un cero.
+- Rotar, cambiar y retirar exigen un motivo del catálogo (`p_motivo_codigo`); sin código válido, `22023`. Montar standalone no lleva motivo.
+- `neumatico_rotar` rechaza un odómetro menor al del vehículo (`23514`) y, como montar y desmontar, sube `vehiculos.odometro_km` solo si el valor es mayor.
+
+### AA.2 Flags y ayudantes
+- `clientes.odometro_obligatorio` (panel) y `clientes.odometro_obligatorio_api` (API): `boolean not null default false`, con privilegio de columna `select` para `authenticated`. `authenticated` no escribe ninguno: los cambia el equipo por SQL (docs/11 §3.2.2).
+- `odometro_obligatorio_validar(bigint, integer)` (panel) y `odometro_obligatorio_api_validar(bigint, integer)` (API). Ambos `SECURITY DEFINER`, `search_path = ''`, sin ejecución para `public`, `anon` ni `authenticated`. El mensaje contiene «odometro» a propósito: el handler de la API lo traduce a 422 (docs/07).
+
+### AA.3 Catálogo `motivos_movimiento`
+- Columnas: `id`, `cliente_id` (null = base), `tipo`, `codigo`, `etiqueta`, `orden`, `activo`, `created_at`. `tipo` ∈ `rotacion`, `rotacion_disco`, `alineacion`, `cambio`, `desmontaje`, `baja`. Índices únicos parciales: `(tipo, codigo)` para la base y `(cliente_id, tipo, codigo)` para los propios.
+- `rotacion_disco` y `alineacion` están en el CHECK sin filas sembradas: son de la ola siguiente.
+- Catálogo base cerrado, sin códigos inventados:
+  - `baja` (6): `desgaste` Desgaste · `danio` Daño · `venta` Venta · `chatarra` Chatarra · `devolucion_proveedor` Devolución al proveedor · `otro` Otro.
+  - `rotacion` (5): `swap_20000` Swap a 20.000 km · `diferencia_huellas` Diferencia entre huellas · `paso_direccional_a_traccion` Direccional pasa a tracción o eje loco · `paso_a_eje_loco` Paso a eje loco · `otro` Otro.
+  - `cambio` (4): `desgaste` Desgaste · `danio` Daño o pinchazo · `desgaste_irregular` Desgaste irregular · `otro` Otro. Propuesta pendiente de confirmar con negocio.
+  - `desmontaje` (4): `desgaste` Desgaste · `danio` Daño o pinchazo · `traslado` Pasa a otro vehículo o al stock · `otro` Otro. Propuesta pendiente de confirmar con negocio.
+- `otro` exige texto (máx. 300) en todos los tipos, y es el único código que guarda texto: con otro código el trigger pone `motivo_texto` en NULL y el motivo queda con la etiqueta del catálogo. Los seeds usan `on conflict ... do update` para etiqueta y orden: volver a correr la migración cambia el texto, no borra filas ni cambia códigos.
+- RLS de lectura: la base la ve cualquier usuario con cliente (un usuario «sin perfil» no la ve); el personalizado, solo su cliente; el admin del equipo ve todo. No hay políticas de escritura: el catálogo se cambia con una migración.
+
+### AA.4 Motivo por tipo de evento (propuesta)
+El trigger `eventos_motivo_validar` (`before insert or update of tipo, motivo_codigo, motivo_texto`) valida el código contra el catálogo **y** contra el tipo de evento, también en escrituras directas, y pone `motivo_texto` en NULL si el código no es `otro`:
+
+| Evento (`eventos_neumatico.tipo`) | Tipos de catálogo que admite |
+|---|---|
+| `rotacion` | `rotacion`, `rotacion_disco`, `alineacion` |
+| `desmontaje` | `desmontaje`, `cambio` |
+| `baja` | `baja` |
+| `reencauche` | `cambio` |
+| `montaje` | `cambio`, `baja` |
+| `reparacion` y el resto | ninguno: no admite motivo |
+
+Es una propuesta que sale de lo que escriben las RPC: desmontar y cambiar con destino baja usan el tipo `baja`; con otro destino, desmontar usa `desmontaje` y cambiar usa `cambio`. El montaje del neumático nuevo en cambiar lleva el mismo motivo que el retiro. Confirmar con negocio antes de ampliarla.
+
+### AA.5 Firmas
+- `neumatico_montar`: sin motivo (montaje standalone).
+- `neumatico_desmontar` y `neumatico_cambiar`: agregan al final `p_motivo_codigo text default null` y `p_motivo_texto text default null`. `p_motivo` se conserva por compatibilidad de firma y no decide nada: el motivo es `p_motivo_codigo`.
+- `neumatico_rotar(p_vehiculo_id, p_pos_a, p_pos_b, p_odometro_km integer default null, p_motivo_codigo text default null, p_motivo_texto text default null)`.
+- `api_guardar_montaje`: agrega `p_odometro_km integer default null` al final. El Deno viejo sigue llamando sin él.
+
+### AA.6 Historia y nulos
+- Los eventos anteriores quedan con `motivo_codigo` y `motivo_texto` NULL: no se migran motivos ni textos. No hay `update` masivo, no se reevalúan alertas y no se activa ningún cliente.
+- Un `odometro_km` NULL en un evento es «Sin dato», no cero.
+
+### AA.7 Compatibilidad y despliegue
+- Incompatibilidad documentada: una llamada antigua a rotar, cambiar o desmontar sin `p_motivo_codigo` responde `22023`, aunque traiga `p_motivo`. Entre aplicar la migración y fusionar el panel, esas tres acciones fallan en producción. Por eso el orden es migración aplicada y verificada, luego fusión del front (docs/11 §3.1).
+- Montar sigue funcionando con el panel anterior, porque no lleva motivo y el flag de movimientos empieza en `false`.
+- Aplicar la migración no cambia la exigencia de ningún cliente: los dos flags siguen en `false` hasta que se activen (docs/11 §3.2.2).
+
+### AA.8 Pruebas
+- SQL: `tests/sql/t_105_odometro_motivos.sql`. Cubre el catálogo y los flags (conteos y grants), la RLS por rol (global, sucursal, cliente, sin perfil, admin, anon), los flags en `false` y en `true` para montar, desmontar, cambiar, rotar y la API, el odómetro menor (`23514`), CA-14 por RPC (código inexistente, de otro tipo, «otro» sin texto, texto de 301, motivo inactivo, cambio a baja y a reparación), el trigger en escrituras directas (el texto solo con «otro», sección L) y CA-03 (rotar 1 a 7 en 6×2 con motivo y odómetro).
+- `t_90` y `t_96` pasan sin cambios. `t_96` recorre todas las columnas de `clientes` (las nuevas son legibles y no escribibles por `authenticated`) y `t_90` las de `eventos_neumatico`.
+- La migración corre dos veces en `tests/sql/run.sh` (idempotencia).
+
+### AA.9 Migración aplicada
+- `20261126020000_odometro_motivos.sql` **aplicada en producción** (confirmada con `supabase migration list --remote`). Depende de `20261126010000_auxilio_tramos_km.sql` (apéndice Z), también aplicada.
+
+### AA.10 Interfaz: clics y pruebas (rotar y cambiar)
+- Rotar: antes, 2 acciones (elegir la posición y «Rotar»). Ahora, 4 (posición, «Rotar», motivo y Enter), más el odómetro tecleado cuando el cliente lo exige. El aumento lo pide RN-14 (motivo obligatorio) y RN-12 (odómetro). «Rotar» abre el diálogo con el motivo enfocado y sin elegir, para que el operario lo decida; al cancelar, el foco vuelve al botón «Rotar».
+- Cambiar: no suma clics. El motivo viene con «Desgaste» marcado.
+- E2E: `taller.mjs` confirma la rotación desde el diálogo (`tests/e2e/lib/rotacion.mjs`). `tests/e2e/specs/motivos-odometro.mjs` cubre dos casos: rotar con motivo y odómetro (con el odómetro obligatorio, sin lectura no se envía nada) y cambiar a baja con un motivo del catálogo. Un camión que la RLS oculta avisa «No hay neumático en …» y no llega a la RPC `neumatico_rotar` (prueba «Taller (salto)» de `taller.mjs`).
+- Smoke: `cambio.flow.js` en los modos de cliente y `vehiculo.flow.js` en `detalle` (el foco de Rotar: al abrir, en el motivo; al cancelar, vuelve al botón que lo abrió).
+- Unitarias: `tests/unit/motivos.test.mjs` y `tests/unit/cambio-neumatico.test.mjs`.
+- Escenas visuales (`tests/visual/scenes.js`): `confirmar-intercambio` elige el motivo y confirma en el diálogo; `rotar-dialogo` deja el diálogo abierto, sin confirmar.
+
+### AA.11 Interfaz de retirar, montar e historial (C2)
+
+- Retirar (`#ret-motivo`): la lista es el catálogo del tipo del destino: `baja` para el destino baja, `desmontaje` para almacenar y reparación. «Desgaste» viene marcado si está en la lista. «Otro» muestra el campo de texto (máx. 300). Con «otro» sin texto, `domain/montaje.js` responde «Escribir el motivo» antes de llamar a la RPC. Si la base lo recibe igual, `traducirErrorRetiro` lo traduce a ese mismo texto.
+- Odómetro al retirar y al montar: rótulo «(obligatorio)» con el flag `odometro_obligatorio` del cliente, «(opcional)» sin él. La ayuda da la lectura actual del vehículo como referencia: «Obligatorio. No puede ser menor al actual (N km).»
+- Montar (`neumatico_montar`): sin motivo. El evento `montaje` que genera cambiar lleva el motivo del retiro (AA.4).
+- Historial (detalle del vehículo y ciclo de vida): cada evento con motivo muestra «Motivo: …» con `etiquetaMotivo`: la etiqueta del catálogo, el texto con `otro`, o el código si no está en el catálogo cargado.
+- Sin catálogo o sin flag (`cargarMotivosCliente` devuelve null), el diálogo no se abre y avisa con toast: «No se pudieron cargar los motivos. Reintentar» en retirar, «No se pudo abrir el formulario. Reintentar» en montar. No se adivina el flag.
+- Clics: retirar y cambiar no suman clics. El motivo viene marcado y el operario solo lo cambia si no aplica. Montar no tiene motivo.
+- Pruebas: smoke `montar`, `montar-sucursal`, `detalle`, `detalle-admin`, `cliente` y `secuser` (`cliente` y `secuser` corren además `cambioFlow`). E2E: `tests/e2e/specs/montar-neumaticos.mjs` (retirar con catálogo, «otro» con texto, `p_motivo` libre rechazado, odómetro obligatorio con el flag, restablecido en `finally`). Unitarias: `tests/unit/montaje.test.mjs`. Escenas visuales de rol cliente, en desktop y móvil: `retirar-neumatico`, `montar-neumatico`, `montar-nueva`, `montar-siguiente`, `detalle-rueda`, `cambio-neumatico`, `cambio-cubierta`, `cambio-almacenar`, `rotar-dialogo` y `confirmar-intercambio`.
+- Lectura de los flags: la API lee `odometro_obligatorio_api` con service_role (docs/07 §4.1), porque el rol `api` con su JWT no ve su fila de `clientes` por RLS. Lo cubre la sección K de `tests/sql/t_105_odometro_motivos.sql`.
+
+# Apéndice AB · Ola 2, base: ejes, umbrales de dirección y alertas por tipo (`20261126030000_ejes_direccion_alertas.sql`)
+
+Implementa la base de la ola 2 de F8: RN-02, RN-05, RN-06 y RN-31 (docs/23), el servicio del vehículo (D5) y los umbrales de dirección y de swap por cliente. Las decisiones D1 a D8 están en AB.2 y la migración las cita por número. El panel ya está en dev (diálogo «Distribución y servicio», alertas por tipo, aviso de umbrales), pero depende de esta migración para funcionar (AB.1).
+
+### AB.1 Estado y orden de despliegue
+- **Aplicada en producción** (verificado el 2026-11-27, con las de hasta `20261126050000`): `20261126030000_ejes_direccion_alertas.sql`.
+- Depende de `20261126020000` (AA) y, en cadena, de `20261126010000` (Z), `20261126000000` (Y), `20261125500000`, `20261123000000` y `20261120500000`, cuyas definiciones reemplaza.
+- **Contradicción resuelta:** `20261126020000` y `20261126010000` están aplicadas en producción (confirmado con `supabase migration list --remote`); AA.9 y Z.7 ya lo dicen.
+- Orden: (1) confirmar la cadena; (2) `supabase db push --dry-run` limpio; (3) aplicar con el CLI, nunca con el MCP `apply_migration`; (4) verificar con la API real y el JWT de cada rol; (5) recién después fusionar dev → main. Fusionar antes rompe el panel: el diálogo llama a `vehiculo_fijar_servicio` y la vista de alertas pide `color` y `umbral_km` a `v_alertas`, que solo existen con la migración aplicada.
+
+### AB.2 Decisiones
+- **D1 · Swap.** Solo cubiertas montadas de vida 0. Los km son el tramo abierto (odómetro actual menos el del montaje), no los tramos cerrados. La alerta `swap` se abre al llegar a `swap_km` del cliente (20.000 por defecto) y guarda `km_actual` y `umbral_km`. Se cierra con `sin_datos` si la cubierta está en auxilio (posición 99), aunque haya cambiado de posición (Apéndice W.2); con `rotacion` si cambió la posición o la cubierta ya rotó; y con `sin_datos` si el km falta o baja de `swap_km` sin rotación.
+- **D2 · Cierre de dirección por rotación.** La alerta de dirección se cierra primero con `sin_datos` si la cubierta está en auxilio (posición 99, Apéndice W.2) o no hay huella, aunque haya cambiado de posición. Si no, con `rotacion` solo si cambió la posición del neumático; mientras está abierta, la posición queda fija en la alerta. Sin cambio de posición: `reemplazada` si la huella está bajo el retiro, `recuperada` en el resto.
+- **D3 · Dirección.** Solo en el eje de dirección (`rol_eje = 'direccion'`), con huella medida y no bajo el retiro: bajo el retiro manda la alerta roja (RN-08). El límite se evalúa antes que el aviso, porque el rango del aviso incluye al límite. Se cierra también si el neumático deja el eje de dirección. Motivo nuevo `reemplazada`.
+- **D4 · km por mm, fuera de esta ola.** `clientes.km_por_mm_revision` es nulo por defecto, y nulo apaga el tipo `km_por_mm`. CA-07 queda fuera. El campo no tiene parámetro en `alerta_configurar`: hoy solo lo cambia SQL del equipo.
+- **D5 · Servicio del vehículo.** `vehiculos.servicio` admite `camion`, `bus` o nulo. `vehiculo_fijar_servicio` usa `neumatico_autorizar_vehiculo`, el mismo permiso que la distribución; un valor fuera de catálogo responde 23514 «servicio fuera de catálogo». Vacío o nulo deja el servicio sin definir. Grant solo para `authenticated`.
+- **D6 · Relleno al aplicar.** La última sentencia de la migración evalúa toda la flota de clientes activos con las reglas nuevas (AB.5).
+- **D7 · Irregular.** La diferencia entre huellas se redondea a 0,1 mm. La alerta se abre con `>=` el umbral `irregularidad_mm`, sin histéresis. Se cierra con `recuperada` al bajar del umbral, o con `sin_datos` si falta la medición o la rueda está en auxilio.
+- **D8 · Umbrales de dirección.** Aviso 8 mm y límite 6 mm por defecto (`direccion_aviso_mm`, `direccion_limite_mm`). El check exige `0 < límite < aviso <= 99,9`, y `alerta_configurar` rechaza valores con más de un decimal.
+
+### AB.3 Objetos
+- **Clientes:** `direccion_aviso_mm numeric(4,1) not null default 8`, `direccion_limite_mm numeric(4,1) not null default 6`, `swap_km integer not null default 20000` y `km_por_mm_revision integer` (nulo). Checks `clientes_direccion_umbrales_ck`, `clientes_swap_km_ck` (1.000 a 200.000) y `clientes_km_por_mm_ck` (nulo o mayor que 0). Privilegio de columna: `select` de las cuatro para `authenticated`, sin escritura directa.
+- **Vehículos:** `servicio text` con `vehiculos_servicio_ck` (`camion`, `bus` o nulo).
+- **Alertas:** `tipo` con `alertas_tipo_ck` (`limite`, `direccion_aviso`, `direccion_limite`, `irregular`, `swap`, `km_por_mm`). `resuelta_motivo` con `alertas_resuelta_motivo_ck`, que suma `rotacion` y `reemplazada`. Columnas nuevas `km_actual` y `umbral_km`; `umbral_mm`, `mm_apertura`, `mm_minimo` y `mm_actual` pasan a nulables, y `alertas_valores_ck` exige los km en swap y los cuatro mm en el resto. Índice único `alertas_una_abierta_por_tipo_uk` sobre (`neumatico_id`, `tipo`) donde `estado <> 'resuelta'`, que reemplaza a `alertas_una_abierta_uk`.
+- **Funciones:** `distribucion_ejes` y `rol_eje_posicion` (inmutables; la posición 99 es `auxilio`); `vehiculo_fijar_servicio` (nueva); `alerta_estado_tiros` (estado por neumático que usa el sync); `km_tramos_cubierta_interno` (sin ejecución para `authenticated`) y `km_tramos_cubierta` (wrapper con la misma firma y permisos); `alerta_sincronizar(bigint, bigint[] default null)`, que evalúa tipo por tipo en sentencias separadas; `alerta_configurar`, que pasa de 8 a 11 argumentos (los tres nuevos con `default null`, así el panel actual sigue llamándola), exige administrador de empresa (42501 «permiso denegado») y tiene grant solo para `authenticated`; `trg_alerta_vehiculos()`. `alerta_estado_tiros`, `alerta_sincronizar` y `trg_alerta_vehiculos` no tienen ejecución para `public`, `anon` ni `authenticated`.
+- **Vistas** (todas con `security_invoker = true`): `v_estado_neumaticos` suma al final `distribucion`, `servicio`, `rol_eje` y los umbrales de dirección del cliente. `v_resumen_flota_cliente` da severidad 3 solo al límite. `v_alertas` suma al final `color` (rojo para `limite`, amarillo para el resto), `km_actual` y `umbral_km`; `valor` es el km en swap y los mm en el resto; no muestra las alertas de la posición 99. Grant: `select` para `authenticated`.
+- **Triggers:** `trg_alerta_neumaticos_ins` (after insert) y `trg_alerta_neumaticos_upd` (after update de `estado`, `posicion`, `vehiculo_id`, `idneumatico` y `vida`), diferidos (`deferrable initially deferred`), llaman a `trg_alerta_neumaticos()`, que viene de `20261118500000_alerta_critica.sql` y no se redefine aquí. `trg_alerta_vehiculos` (after update de `distribucion` y `odometro_km`), diferido. `trg_alerta_clientes` (after update de los umbrales, histéresis, irregularidad, dirección y swap; no incluye `km_por_mm_revision`, por D4).
+
+### AB.4 Pruebas
+- SQL: `tests/sql/t_106_ola2_alertas.sql` (de T1, en dev): cierres en orden de prioridad (dirección y swap; la posición 99 cierra con `sin_datos`), desparejo, `v_alertas`, `vehiculo_fijar_servicio` y roles (admin de empresa, sucursal, sin perfil). Sin prueba SQL todavía: `rol_eje_posicion` (paridad con el JS). Lo existente sobre tramos de km es `tests/sql/t_104_auxilio_tramos_km.sql`.
+- Unitarias: `tests/unit/rol-eje.test.mjs` (espejo JS de `rol_eje_posicion`).
+- E2E: `tests/e2e/specs/ola2-alertas-servicio.mjs` (color, severidad y umbral por tipo con el JWT del rol global; servicio con `vehiculo_fijar_servicio`, que el diálogo muestra al reabrir; aviso de umbrales para el administrador de empresa). `alertas-dispositivos.mjs` ya existía y pasó 1/1 en Postgres 17 local con esta base.
+
+### AB.5 Riesgos de despliegue
+- **D6 abre alertas de golpe.** El relleno evalúa toda la flota con los tipos nuevos: en flotas reales aparecen alertas `irregular`, de dirección y `swap` que antes no existían. Es el efecto esperado, pero hay que avisarlo a los clientes antes de aplicar.
+- **Compatibilidad.** Según la migración, el panel actual sigue llamando a `alerta_configurar` gracias a los `default null` (comentario de la sección de la función), y las columnas nuevas de las vistas van al final. El diálogo de servicio y la vista de alertas nueva dependen de la migración (AB.1).
+- **Rendimiento.** `trg_alerta_neumaticos_upd` no tiene `WHEN` (AB.6): se dispara aunque el valor no cambie.
+
+### AB.6 Pendientes
+- (TL R1) `trg_alerta_neumaticos_upd` perdió el `WHEN (old.x is distinct from new.x …)`: solo rendimiento; reponerlo en una migración futura.
+- (TL R1) Resuelto: el comentario de la sección 3 dice que el servicio lo fija el administrador de empresa o la sucursal (igual que la distribución).
+- (TL R1) Las alertas no-límite de vehículos inactivos no se cierran solas; ya pasaba con `limite`.
+- (TL R1) Relleno D6: ver AB.5.
+- Comentarios de la migración: corregidos (RN-07 quitada de la cabecera, la sección 4 y D3, porque RN-07 en docs/23 es `km_por_mm`; la cita de la prueba pasa a `tests/unit/rol-eje.test.mjs`). Resuelto: la sección 2 de la migración dice que `alerta_configurar` cambia los tres umbrales de dirección y swap, no `km_por_mm_revision` (D4).
+- Resuelto: el comentario de la sección 3 cita el Apéndice W.2 solo para la posición 99; la falta de medición va a D2.
+- **Abierto (negocio):** la regla «simple antes del primer doble = dirección» (igual en `rol_eje_posicion` y en `rolEjePosicion`) da dirección al segundo eje simple delantero de un 8x4 (`SSDD`). Confirmar si en camión ese eje dirige; si no, las alertas de dirección lo evalúan igual.
+- Contradicción de estados de migraciones: ver AB.1.
+
+### AB.7 Interfaz
+- El diálogo «Distribución y servicio» guarda con dos RPC: la distribución con `vehiculo_cambiar_distribucion` y el servicio con `vehiculo_fijar_servicio`. Sigue en tres clics (abrir, elegir, guardar; Enter guarda).
+- El aviso de umbrales en Alertas nombra «Empresa > Umbrales» y solo lo ve el administrador de empresa.
+
+# Apéndice AC · Ola 3: rotación en disco, alineación y desgaste lateral (`20261126040000_disco_alineacion.sql`)
+
+Implementa RN-05 (cierre por rotación en disco), RN-15, RN-16 y RN-17 (docs/23). Depende de `20261126030000` (apéndice AB) y de `20261126020000` (apéndice AA, motivos y odómetro). **Aplicada en producción** (verificado el 2026-11-27).
+
+## AC.1 Desgaste lateral (R1)
+- `lateral = round(|mm1 − mm3|, 1) >= irregularidad_mm` (2,0). Es la diferencia entre la huella interna y la externa, distinta del rango de las tres huellas de RN-06.
+- `irregular` sigue siendo el rango de las tres huellas (`max − min >= irregularidad_mm`). Lateral e irregular son excluyentes: una cubierta tiene como mucho un aviso abierto. `alerta_desgaste_tipo(p_lat, p_dif, p_irr)` devuelve un único tipo (`lateral` primero, luego `irregular`).
+- Cambio de tipo en la misma fila: si el tipo cambia entre dos sincronizaciones, es la misma fila (mismo `alerta_id`), vuelve a `abierta` con `reconocida_at` nulo y `abierta_at` nuevo. No se crea una segunda fila ni se silencia la alerta.
+- Tipo `lateral` añadido al CHECK de `alertas`. `alerta_estado_tiros` cambia de forma (columnas `lat`, `rota`, `rotada_at`, `alineada_at`), así que se recrea con drop y create.
+- `v_estado_neumaticos` suma `asimetria_lateral_mm` y `desgaste_lateral` al final. `v_alertas` (security_invoker) muestra «Revisar alineación: …» para `lateral`.
+
+## AC.2 Rotación en disco y alineación: diseño
+- `neumatico_rotar_disco(p_vehiculo_id, p_posicion, p_odometro_km, p_motivo_codigo, p_motivo_texto)` → `{vehiculo_id, neumatico_id, posicion, duplicada}`. Invierte interior y exterior de una cubierta sin cambiar su eje. Motivos admitidos: `desgaste_lateral`, `swap_20000` y `otro` (con texto).
+- `vehiculo_alinear(p_vehiculo_id, p_odometro_km, p_motivo_codigo, p_motivo_texto)` → `{vehiculo_id, neumaticos, duplicada}`. Registra un evento `alineacion` por cada cubierta montada, sin el auxilio (posición 99). Motivos: `desgaste_lateral`, `control`, `reparacion_tren` y `otro` (con texto).
+- Concurrencia: cada RPC toma `for update` sobre el neumático (o el vehículo) y aplica una ventana de 30 s. Una segunda llamada igual dentro de esa ventana devuelve `duplicada: true` y no escribe nada.
+- Catálogo: `rotacion_disco` y `alineacion` en el catálogo de motivos (RN-14: motivo obligatorio).
+- Errores: 22023 (rotar en disco el auxilio, sin cubiertas montadas en el vehículo, motivo fuera del catálogo, «otro» sin texto, `swap_20000` en alineación, sin odómetro si el cliente lo exige), 22004 (posición nula), P0002 (sin cubierta en la posición), 23514 (posición fuera de 1 a 99, cubierta dada de baja, odómetro negativo o menor al del vehículo), 42501 (vehículo ajeno).
+- La rotación en disco no cambia `neumaticos` ni corta el tramo de km (`v_km_cubierta.km_tramo_actual` no cambia).
+
+## AC.3 Cierres
+| Acción | swap | lateral | irregular | motivo |
+|---|---|---|---|---|
+| Rotación de posición (`neumatico_rotar`) | cierra | cierra | cierra | `rotacion` |
+| Rotación en disco (`neumatico_rotar_disco`) | cierra | cierra | cierra | `rotacion` |
+| Alineación (`vehiculo_alinear`) | no | cierra | no | `alineacion` |
+
+- No se reabre sin medición posterior: el cierre queda hasta que una medición nueva, posterior a la atención, vuelva a cumplir la regla. Sincronizar sin medición nueva no reabre.
+- `neumatico_rotar` solo mueve las posiciones; el cierre lo hace la sincronización del trigger al confirmar la transacción. Las pruebas llaman a `alerta_sincronizar` a mano porque el trigger no corre dentro de la transacción de prueba.
+
+## AC.4 Trigger: guarda en lugar de WHEN
+- `CREATE CONSTRAINT TRIGGER` no admite `WHEN` en Postgres. El filtro es la guarda al inicio de `trg_alerta_neumaticos`: sale sin sincronizar si el `UPDATE` no cambia estado, posición, vehículo, identificador ni vida. `set constraints all immediate` antes de tocar `updated_at` evita que el sync pendiente lo pise.
+
+## AC.5 Pruebas
+- SQL: `tests/sql/t_107_ola3_disco_alineacion.sql` (R1 por bandas T04 a T07 y bordes; cambio de tipo en la misma fila; rotación en disco con sus errores, odómetro, duplicada y tramo de km; alineación; rotación de posición; catálogo; guarda del trigger; `rol_eje_posicion`; roles y visibilidad por sucursal).
+- Actualizadas por la ola: `t_55` (columnas de `v_estado_neumaticos`), `t_60` (tipos del demo: `direccion_aviso,direccion_limite,lateral,limite`), `t_88` (conteo de columnas), `t_96` (dos RPC nuevas en el grupo `recorta`), `t_105` (catálogo de motivos con `rotacion_disco`).
+- `t_104_ola2_alertas.sql` renombrado a `t_106_ola2_alertas.sql` (sin cambios de contenido).
+- E2E: `tests/e2e/specs/ola2-alertas-servicio.mjs` acepta el tipo `lateral`.
+
+## AC.6 Consulta de conteo tras aplicar
+```sql
+select tipo, estado, count(*) from public.alertas where tipo in ('irregular','lateral') group by 1, 2;
+```
+
+## AC.7 Riesgos de despliegue
+- **Cambio de tipo en el relleno.** El relleno `alerta_sincronizar(c.id, null)` de todos los clientes reevalúa la flota con la regla nueva. Las cubiertas cuya diferencia entre huella interna y externa es de 2 mm o más pasan de `irregular` a `lateral` en la misma fila. Es el efecto esperado; conviene avisarlo antes de aplicar y comparar con la consulta del AC.6.
+- **Demo.** Las tres cubiertas «irregular» del seed (diferencia de 3 mm entre huellas) aparecen ahora como `lateral`, y el demo ya no muestra `irregular`. Cambio de comportamiento aceptado en la ola.
+
+## AC.8 Desviaciones y pendientes
+- Desviación de T1 (punto 8): `WHEN` en `CREATE CONSTRAINT TRIGGER` sustituido por la guarda del AC.4.
+- Resuelto (AB.6): el filtro que faltaba (sin `WHEN` desde la ola 2) queda cubierto por la guarda del AC.4 dentro de la función del trigger.
+
+# Apéndice AD · Ola 4: caída brusca, corrección de mediciones y moneda por defecto (`20261126050000_calidad_moneda.sql`)
+
+Implementa RN-09 y RN-10 (docs/23) y la moneda por defecto de RN-28. Depende de `20261126040000` (apéndice AC: `alerta_configurar` de 11 argumentos y el catálogo de motivos con `rotacion_disco` y `alineacion`) y de `20261120500000` (apéndice de cierre de escrituras: privilegios por columna de `clientes` y `costo_registrar` con moneda). **Aplicada en producción** (verificado el 2026-11-27).
+
+## AD.1 Concurrencia
+- `medicion_corregir` toma `for update` sobre la medición a través de `medicion_autorizar`. Dos correcciones simultáneas se serializan.
+- Idempotencia: si la medición ya tiene `corregida_at` y los tres valores pedidos son iguales a los guardados, la RPC devuelve `cambiado: false` y no escribe ni audita de nuevo. Un doble envío deja un solo registro en `audit_log`.
+- El trigger de calidad (`trg_mediciones_calidad`, AFTER INSERT) no rechaza nunca la medición: solo la marca.
+
+## AD.2 Columnas y privilegios
+- `clientes.caida_brusca_mm numeric(4,1) not null default 5`, con `check (caida_brusca_mm > 0 and caida_brusca_mm <= 30)`. Umbral de RN-09 por cliente.
+- `clientes.moneda_default text not null default 'USD'`, con `check (moneda_default ~ '^[A-Z]{3}$')`. Moneda de los costos cuando la llamada no la indica (RN-28).
+- `mediciones.corregida_at timestamptz`: marca las mediciones corregidas a mano.
+- `grant select (caida_brusca_mm, moneda_default) on public.clientes to authenticated`. No hay `update` directo: los cambios pasan por `alerta_configurar` y `cliente_fijar_moneda`.
+
+## AD.3 Regla de caída brusca (RN-09)
+- Referencia: la última medición `calidad = 'valida'` de la misma cubierta (mismo vehículo y posición).
+- Caída = huella mínima previa menos huella mínima nueva, redondeada a 0,1 mm. Si la caída es igual o mayor que `caida_brusca_mm`, la medición queda `sospechosa`.
+- Un evento entre ambas mediciones de tipo `reencauche`, `reparacion` o `montaje` anula la comparación; en una medición por posición sin cubierta identificada, también `desmontaje`, `rotacion` o `baja` de esa posición.
+- Texto del motivo: «Caída brusca de X mm desde la medición anterior», con coma decimal. Si hay varios motivos, se unen con «; » (la huella primero, luego la caída).
+- Las mediciones históricas no se recalculan (ver AD.9).
+
+## AD.4 `medicion_corregir` (RN-10)
+- Firma: `medicion_corregir(p_medicion_id bigint, p_mm1 numeric, p_mm2 numeric, p_mm3 numeric, p_motivo_codigo text, p_motivo_texto text default null) returns jsonb`.
+- Devuelve `{id, mm1, mm2, mm3, promedio, cambiado}`. Lo corregido queda `valida`, con `calidad_motivo = 'Corregida: ' || motivo` y `corregida_at`. Es la referencia de la siguiente caída.
+- Motivo del catálogo `correccion_medicion`: `error_calibre`, `huella_mal_tomada`, `carga_manual` y `otro` (con texto). Lo valida `motivo_movimiento_validar`.
+- Errores: 42501 (medición ajena o sin perfil), 22004 (valores nulos), 23514 (valor fuera de 0 a 30 mm o NaN), 22023 (más de un decimal, medición invalidada sin revalidar, motivo fuera de catálogo o «otro» sin texto).
+- Auditoría: `CORREGIR_MEDICION` con `antes` y `despues`. El rol sale de `perfiles`: administrador de empresa (`admin_empresa`) o sucursal (`sucursal`).
+- Autorización: `medicion_autorizar` (cliente y, si la tiene, su sucursal). La RPC está en el grupo «recorta» de `t_96`: su cuerpo no cita el rol administrador global.
+
+## AD.5 `cliente_fijar_moneda`
+- Firma: `cliente_fijar_moneda(p_cliente_id bigint, p_moneda text)` → `{cliente_id, moneda, cambiado}`. Solo el administrador de empresa, sobre su propio cliente (`admin_empresa_cliente_id()`).
+- Errores: 42501 (perfil ajeno o sin administrador de empresa), 23514 (código que no son tres letras mayúsculas).
+- `p_moneda` se normaliza con `upper(btrim(...))`. Si ya es la moneda del cliente, no escribe (`cambiado: false`).
+- Auditoría: `FIJAR_MONEDA` (rol `admin_empresa`). El UPDATE también lo registra `trg_audit_clientes`, así que quedan dos filas por cada cambio. Es el comportamiento actual de `clientes`; se revisa en AD.8.
+
+## AD.6 `alerta_configurar` con 12 argumentos
+- Se agrega `p_caida_brusca_mm numeric default null` al final. Sin valor, no cambia.
+- Errores: 22023 (más de un decimal), 23514 (menor o igual que 0, o mayor que 30).
+
+## AD.7 Moneda por defecto en costos
+- `costo_registrar` y `recauchutado_aceptar` tienen `p_moneda text default null`. Sin valor, la moneda es `upper(btrim(coalesce(p_moneda, clientes.moneda_default, 'USD')))`.
+- Los costos ya registrados no cambian de moneda. Las llamadas que pasan `p_moneda` se respetan tal cual, en mayúsculas.
+- Cambian firmas: se recrean con drop y create (`medicion_evaluar_calidad`, `alerta_configurar`, `costo_registrar`, `recauchutado_aceptar`).
+
+## AD.8 Catálogo y desviaciones
+- `motivos_movimiento_tipo_ck` admite `correccion_medicion`. Seed: `error_calibre` (1), `huella_mal_tomada` (2), `carga_manual` (3), `otro` (9).
+- Pendiente: decidir si `trg_audit_clientes` y la fila `FIJAR_MONEDA` deben quedar juntas o si una sobra. Hoy se conservan las dos.
+- La sincronización de alertas al corregir la hace `trg_alerta_mediciones_upd`, sin otra llamada; `t_108` prueba que una lectura de 2 mm corregida a 9 mm resuelve la alerta de límite como `recuperada`.
+- Desviación de la especificación: en el caso «Recauchutado entre la previa (4) y la nueva (12)» no hay caída (es un aumento). La prueba de caída usa previa 10, reencauche y nueva 4. En la cadena «nueva 5,2» con umbral 5, la caída es de 4,8 (válida), así que la cadena usa 5,0.
+
+## AD.9 Consultas de solo lectura para producción
+Correr antes de aplicar; no modifican datos.
+
+```sql
+-- Costos por cliente y moneda (qué moneda tienen los datos ya cargados)
+select cliente_id, moneda, count(*) from public.costos_neumatico group by 1, 2 order by 1, 2;
+```
+
+```sql
+-- Mediciones históricas que serían caída brusca con el umbral de 5 mm (no se recalculan)
+with v as (
+  select m.id,
+         least(m.mm1, m.mm2, m.mm3) as minimo,
+         lag(least(m.mm1, m.mm2, m.mm3)) over (partition by m.vehiculo_id, m.posicion order by m.created_at, m.id) as prev_min
+    from public.mediciones m
+   where m.calidad = 'valida' and m.vehiculo_id is not null
+)
+select count(*) from v where prev_min - minimo >= 5;
+```
+
+Nota: la consulta agrupa por vehículo y posición (la cubierta en `mediciones`), usa solo las `valida` y no contempla los eventos entre mediciones. Es una estimación para dimensionar el efecto; no reemplaza la regla del trigger.
+
+## AD.10 Pruebas
+- SQL: `tests/sql/t_108_ola4_calidad_moneda.sql` (caída brusca con sus bordes, eventos entre, corrección y su idempotencia, auditoría con rol, moneda por defecto en costos, privilegios por columna y permisos por rol).
+- Ajustes de pruebas existentes: `t_88` (umbral de la caída aislado en B4; la medición de B2 queda con caída de 4 mm, por debajo del umbral), `t_91` (el costo explícito de R7 pasa a `UYU` para mantener la mezcla de monedas), `t_96` (dos RPC nuevas en el grupo «recorta»; conteos 30 y 33), `t_104` (cohorte CA-13 espera `USD`), `t_105` (catálogo con `correccion_medicion`; conteos 30 y 31).
+- `tests/sql/run.sh` aplica la migración dos veces (idempotencia).
+- E2E: `tests/e2e/specs/admin-empresa.mjs` (umbral de caída: 4 admitido, 31 rechazado; restauración en `finally`) y `tests/e2e/specs/calidad-datos.mjs` (corrección: 403 para un operario de otra sucursal, 200 y `cambiado: true` para el administrador de empresa).
+
+## AD.11 Riesgos de despliegue
+- **Moneda por defecto.** Los costos nuevos sin moneda explícita pasan a USD para todos los clientes. Los costos ya cargados no cambian. Conviene revisar con la consulta del AD.9 antes de aplicar.
+- **Umbral por cliente.** Todos los clientes quedan con 5 mm. Una medición que hoy queda válida puede quedar sospechosa tras la regla nueva, pero solo en mediciones nuevas.
+- **Historia sin recalcular.** Las mediciones anteriores no cambian de calidad. La consulta del AD.9 dimensiona cuántas serían caídas bruscas.
+
+# Apéndice AH · Asistente de reportes: cuota y registro (`20261126090000_asistente_uso.sql`)
+
+Implementa la cuota de 30 preguntas por usuario y día y el registro de uso del asistente de reportes (docs/24 §7 y §9). Sin `service_role`: la Edge Function `asistente-reportes` escribe el registro con las dos RPC de abajo, con el JWT del usuario. Es la única migración del asistente.
+
+## AH.1 Tabla `asistente_uso`
+- Una fila por pregunta: `user_id` (FK a `auth.users`, cascada), `cliente_id` (FK a `clientes`, cascada), `dia` (día calendario de Montevideo, fijado por `asistente_reservar` al insertar), `created_at`, `resultado` (`en_curso`, `ok`, `error` o `cuota`), `modelo` (hasta 100), `tools` (`text[]`, hasta 20), `tokens_entrada`, `tokens_salida`, `duracion_ms` (enteros no negativos), `costo` (`numeric(12,6)`, no negativo), `prompt_version` (hasta 20), `aviso` (hasta 60) y `cerrada_at`.
+- Índices: `(user_id, dia)` y único parcial `(user_id, dia) where resultado = 'cuota'`: a lo sumo una fila de cuota por usuario y día.
+- No guarda texto de la pregunta ni de la respuesta.
+- Privilegios: `revoke all` a `public`, `anon` y `authenticated`; `grant select` solo a `authenticated`. Sin `insert`, `update` ni `delete` para ningún rol: solo las RPC escriben.
+- RLS: política `asistente_uso_select` para `authenticated`, con `user_id = auth.uid()` o `is_admin()`.
+
+## AH.2 `asistente_reservar(p_cliente_id bigint default null) returns jsonb`
+- `security definer`, `search_path = ''`, `volatile`. Ejecución solo para `authenticated`.
+- Autorización según el perfil, dentro de la función:
+  - Sin sesión, sin perfil, perfil `api` o empresa dada de baja → `42501`.
+  - Admin: `p_cliente_id` obligatorio; si falta, no existe o tiene `deleted_at` → `22023` con el mensaje `cliente_requerido`.
+  - Perfil de cliente: usa el cliente del perfil y **ignora** `p_cliente_id`. Rol `global` si no tiene sucursal; `sucursal` si la tiene, con el nombre de la sucursal.
+- Cuota: toma un bloqueo consultivo por usuario (`pg_advisory_xact_lock`) y cuenta las filas del día con `resultado <> 'cuota'`. Con 30 o más, inserta una fila `cuota` (una sola por día) y responde `permitido: false`. Si no, inserta una fila `en_curso` y responde `permitido: true`.
+- Respuesta si se permite: `permitido`, `id`, `usadas` (incluye esta pregunta), `limite` (30), `rol`, `cliente_id`, `cliente_nombre`, `sucursal_id`, `sucursal_nombre`, `costos_visibles` (`precios_visibles()`) y `moneda_default`.
+- Respuesta si se rechaza: `permitido: false`, `usadas` y `limite`.
+
+## AH.3 `asistente_cerrar(p_id, p_resultado, p_modelo, p_tools, p_tokens_entrada, p_tokens_salida, p_costo, p_duracion_ms, p_prompt_version, p_aviso) returns boolean`
+- `security definer`, `search_path = ''`. Solo para `authenticated`.
+- Solo cierra la fila propia `en_curso` y la pasa a `ok` o `error`. Devuelve `false` si la fila no es del usuario, no existe o ya estaba cerrada. No puede pasar una fila a `cuota` ni borrarla.
+- Valida antes del update con `22023`: resultado distinto de `ok`/`error`, modelo de más de 100, más de 20 tools, valores negativos, `prompt_version` de más de 20 o `aviso` de más de 60. Un valor nulo conserva lo que ya guardó `asistente_reservar`.
+
+## AH.4 Por qué sin `service_role` y el riesgo aceptado
+- Las tools corren con el JWT del usuario (docs/24 §4). Escribir el registro con la misma identidad evita una clave de servicio en la función.
+- La cuota no se puede saltar: la única ruta de inserción es `asistente_reservar`, que cuenta antes, y `asistente_cerrar` no puede borrar ni convertir una fila en cuota.
+- Riesgo aceptado: un usuario puede alterar las cifras de uso de sus propias filas (modelo, tokens, costo). Sirven para monitoreo; el gasto lo topa el tope de OpenRouter (docs/24 §7).
+- Una petición que nunca cierra queda `en_curso` y cuenta como usada. No hay limpieza automática.
+
+## AH.5 Concurrencia
+- Dos preguntas simultáneas del mismo usuario con 29 usadas: la primera toma el bloqueo; la segunda espera, cuenta 30 y se rechaza. Usuarios distintos no se bloquean entre sí (claves de bloqueo distintas).
+- Un fallo a mitad de la reserva deshace todo: la transacción de la llamada no deja filas a medias.
+
+## AH.6 Pruebas
+- SQL: `tests/sql/t_120_asistente_uso.sql`. Cubre por rol: global (cuota de 30, una sola fila `cuota`, filas de ayer y `cuota` que no cuentan, cliente del perfil), sucursal (sin costos, nombre de la sucursal), admin (`cliente_requerido`, cliente dado de baja e inexistente), `api`, sin perfil, empresa dada de baja, `anon`; cierre propio, repetido y ajeno; validaciones `22023`; visibilidad de la tabla por rol; escrituras directas `42501`; `prosecdef` y `search_path` vacío.
+- Concurrencia: `tests/sql/concurrencia_asistente_cuota.sh` (dos sesiones reales). Comprobado a mano: sin el `pg_advisory_xact_lock`, la prueba falla con «solo una pregunta debía permitirse».
+- `tests/sql/run.sh` aplica la migración dos veces (idempotencia).
+- Pendiente de integrar: `t_96` exige que toda `security definer` ejecutable por `authenticated` figure en un grupo de su catálogo; las dos RPC deben declararse ahí.
+- E2E: `tests/e2e/specs/asistente.mjs`, con la API real y el JWT de cada rol (su estado está en la entrega de la oleada).
+
+## AH.7 Riesgos de despliegue
+- Aplicar la migración con el CLI (`neumet-aplicar-migracion`) antes de desplegar la función `asistente-reportes` y de fusionar el panel que la llama. Sin la tabla, la función responde error de base.
+- No se modifica ninguna tabla existente: el efecto sobre datos previos es nulo.
+
+# Apéndice AE · Ola 5: compra por lote, vida sin tope y semanas (`20261126100000_compra_lote_vida.sql`)
+
+Implementa la compra por lote de stock (RN-29 y RN-30 de docs/23), la vida de la carcasa sin tope (RN-25, descartado el máximo de tres renovaciones) y las semanas hasta crítico y retiro por la huella mínima (G-04). Depende de `20261126050000` (apéndice AD: moneda y `costo_registrar`) y de `20261113000000` (apéndice de stock de cubiertas: `stock_cubierta_editar` y la política de stock). **Pendiente de aplicar:** se aplica con el CLI (`neumet-aplicar-migracion`), no con el MCP `apply_migration`.
+
+## AE.1 Columnas y privilegios
+- Columnas nuevas en `neumaticos`: `dot` (texto de 4 dígitos, semana y año), `medida`, `profundidad_inicial_mm` (numeric(4,1)), `proveedor`, `factura` y `soporte`. Los checks son `neumaticos_dot_ck` (`^(0[1-9]|[1-4][0-9]|5[0-3])[0-9]{2}$`), `neumaticos_medida_ck` (1 a 30 caracteres), `neumaticos_profundidad_inicial_ck` (mayor que 0 y hasta 30), `neumaticos_proveedor_ck` (hasta 80), `neumaticos_factura_ck` (hasta 60) y `neumaticos_soporte_ck` (hasta 200).
+- Privilegios por columna: `grant select (dot, medida, profundidad_inicial_mm, proveedor, factura, soporte) on neumaticos to authenticated`. La sucursal los lee en las cubiertas que ve; `precio_unidad` sigue sin privilegio para ella (42501).
+
+## AE.2 Validación: `stock_compra_validar(p_datos jsonb)`
+- Helper interno, sin ejecución para `public`, `anon` ni `authenticated`. Lo llaman `stock_cubiertas_agregar_lote` y `stock_cubierta_editar`.
+- DOT: el año se compara con la semana actual como `isoyear * 100 + week`; un DOT posterior a la semana actual se rechaza (22023).
+- Errores (22023 salvo que se indique): «DOT inválido: deben ser 4 dígitos, semana y año (por ejemplo 0825)»; «El DOT no puede ser posterior a la semana actual»; «Los mm iniciales deben estar entre 0,1 y 30»; «Dato desconocido: %» (clave fuera de la lista); «indicar la marca».
+
+## AE.3 Alta por lote: `stock_cubiertas_agregar_lote(p_comun jsonb, p_cubiertas jsonb, p_cliente_id bigint default null) returns jsonb`
+- Retorna `{cantidad, ids}`. Todo o nada: un error no deja filas.
+- Primera sentencia: `select * into v_aut from public.sucursal_autorizar_gestion(p_cliente_id)`. Solo el perfil global gestiona el stock; sucursal, sin perfil y `api` reciben 42501 antes de mirar el contenido del lote. Un global con `p_cliente_id` ajeno también recibe 42501.
+- Límites: entre 1 y 200 cubiertas (22023 «El lote debe tener entre 1 y 200 cubiertas»); «indicar el número de quema» (22023).
+- Quema repetida dentro del lote, comparada sin mayúsculas ni espacios: 23505 «Quema repetida en el lote: <primera aparición>».
+- Quema ya existente en el cliente: 23505 «Ya existe una cubierta con la quema <q>» (se atrapa `unique_violation` del índice único, así que dos envíos simultáneos dejan una sola fila).
+- Cada cubierta queda `almacenado`, condición `nuevo`, vida 0, en la sucursal indicada y con un evento `alta_stock`.
+
+## AE.4 Edición: `stock_cubierta_editar(p_id bigint, p_datos jsonb)`
+- Claves permitidas: `marca`, `modelo`, `fecha_compra`, `precio`, `condicion`, `dot`, `medida`, `profundidad_inicial_mm`, `proveedor`, `factura` y `soporte`. Una clave ajena devuelve 22023.
+- Los datos de compra pasan por `stock_compra_validar`. Un `dot` en blanco lo borra (queda nulo).
+
+## AE.5 Vida sin tope
+- Se quitan los checks de `vida` que tenían tope (un bloque `do` recorre `pg_get_constraintdef ~ '\mvida'` y excluye `recauchutados_vida_nueva_ck`, que se conserva).
+- Checks nuevos: `neumaticos_vida_ck` (vida >= 0), `costos_neumatico_vida_ck` (>= 0), `recauchutados_vida_origen_ck` (`vida_origen` >= 0), `recauchutados_vida_nueva_rango_ck` (`vida_nueva` nula o >= 1) y `neumatico_vidas_vida_ck` (>= 1). Una vida negativa viola el check (23514).
+- `recauchutado_enviar`, `recauchutado_aceptar`, `neumatico_montar` y `neumatico_cambiar` ya no comparan la vida con un máximo. Una cubierta de vida 7 se envía igual.
+
+## AE.6 Semanas hasta crítico y retiro
+- `v_estado_neumaticos.semanas_hasta_critico` y `semanas_hasta_retiro` usan la huella mínima `least(mm1, mm2, mm3)`, la misma que decide el estado (RN-01). Antes proyectaban con el promedio.
+- La tasa no cambia: `regr_slope(promedio, epoch)` sobre al menos 3 mediciones y 14 días. Sin tasa positiva o sin mediciones, las dos semanas son nulas; por debajo del umbral, 0.
+- Ejemplo verificado en `t_121`: mediciones de (10, 10, 10) hace 14 días, (9,5, 9,5, 9,5) hace 7 días y (10, 8, 9) hoy, con crítico 3 y retiro 2: 10 y 12 semanas (con promedio daría 12 y 14).
+
+## AE.7 Textos y catálogo
+- `v_alertas`: el mensaje ya no lleva el umbral entre paréntesis. «Desgaste límite: 2,8 mm»; swap: «Primera rotación: 38.000 km desde el montaje» (km del tramo desde el montaje, con el odómetro del vehículo).
+- Catálogo `motivos_movimiento`: las dos filas base de `swap_20000` (`cliente_id` nulo, en los tipos `rotacion` y `rotacion_disco`) pasan a «Primera rotación». Las filas de cada cliente no cambian.
+
+## AE.8 Consultas de verificación (solo lectura, tras aplicar)
+- Columnas: `select count(*) from information_schema.columns where table_name = 'neumaticos' and column_name in ('dot','medida','profundidad_inicial_mm','proveedor','factura','soporte')`: 6.
+- Checks de vida: `select conname from pg_constraint where conrelid = 'public.neumaticos'::regclass and pg_get_constraintdef(oid) ~ '\mvida'`: solo `neumaticos_vida_ck`.
+- Privilegios: `has_function_privilege('authenticated', 'public.stock_cubiertas_agregar_lote(jsonb,jsonb,bigint)', 'execute')` true; con `anon` false; `has_function_privilege('authenticated', 'public.stock_compra_validar(jsonb)', 'execute')` false.
+- Catálogo: `select count(*) from motivos_movimiento where cliente_id is null and codigo = 'swap_20000' and etiqueta = 'Primera rotación'`: 2 (`rotacion` y `rotacion_disco`).
+
+## AE.9 Pruebas
+- SQL: `tests/sql/t_121_ola5_compra_vida.sql` (autorización antes de validar, alta feliz, límites y duplicados, DOT, mm, longitudes, edición, privilegios por columna, vida sin tope, semanas y mensajes). Pruebas existentes ajustadas a la vida sin tope y a los mensajes nuevos: `t_10`, `t_70`, `t_87`, `t_91`, `t_92`, `t_96`, `t_103` y `t_107`.
+- `tests/sql/run.sh` aplica la migración dos veces (idempotencia).
+- E2E: `tests/e2e/specs/ola5-compra-vida.mjs` (filtro «ola 5»): lote solo del global (403 para sucursal y administrador), alta de dos cubiertas, lectura de DOT y medida con privilegios por columna, repetir la quema (409 sin filas nuevas), doble envío simultáneo (un 200 y un 409) y envío de una cubierta de vida 3.
+- Asistente: `prompt.ts` pasa a `PROMPT_VERSION` `v2` (vida sin tope, «Primera rotación», renovaciones sin tope) y `cpk_por_grupo` lo dice en la descripción de la tool.
+
+## AE.10 Riesgos de despliegue
+- **Orden.** Aplicar la migración con el CLI antes de fusionar el front que llama a `stock_cubiertas_agregar_lote` y antes de desplegar `asistente-reportes` (versión `v2`).
+- **Vidas altas.** Las cubiertas con vida mayor que 3 que ya existen no cambian; el check nuevo solo impide valores negativos.
+- **Semanas.** Las semanas de Stock y del panel cambian al aplicar, porque pasan a usar la huella mínima. Es el criterio pedido en G-04.
+- **Sucursal sin alta.** El usuario de sucursal recibe 42501 al dar de alta por lote, por diseño: la gestión del stock es del perfil global.
+
+# Apéndice AI · Asistente de reportes: consultas, informes y memoria (`20261126110000_asistente_ampliacion.sql`)
+
+Implementa en la base la ampliación del asistente (issue #169, docs/24): consultas sobre un catálogo cerrado, faltantes, plan de trabajo, proyección de retiros, reportes de período (RN-22, RN-23, RN-24, RN-27) y memoria por empresa. Depende de `20261126090000` (apéndice AH) y `20261126100000` (apéndice AE). No modifica datos existentes. Aplicada a producción con el CLI el 2026-11-28.
+
+## AI.1 Cuota
+- `asistente_reservar` admite 60 preguntas por usuario y día (antes 30; reemplaza lo dicho en AH).
+
+## AI.2 Lectura
+Todas `security invoker`: aplican la RLS y los privilegios por columna de quien consulta. Ejecución solo para `authenticated`.
+
+| RPC | Devuelve |
+|---|---|
+| `asistente_catalogo()` | Temas, campos, filtros y métricas admitidos |
+| `asistente_consultar(p_cliente_id, p_consulta)` | Filas o grupos con totales exactos. Hasta 12 filtros, 14 campos, 3 grupos, 8 métricas y 3 órdenes; `limite` 1 a 400, `pagina` 1 a 1.000. Sin SQL libre: las expresiones salen del catálogo y los valores viajan citados |
+| `cobertura_flota(...)` | Posiciones sin neumático registrado y neumáticos montados sin medición («nunca» o de más de 30 días), auxilio aparte, vehículos sin distribución, totales y paginado por vehículo |
+| `plan_de_trabajo(...)` | Trabajos pendientes por vehículo (RN-18, solo el cálculo) |
+| `proyeccion_retiros(...)` | Neumáticos que llegan al retiro en un horizonte de semanas o km (RN-04, solo el cálculo) |
+| `rendimiento_descartadas(p_cliente_id, p_desde, p_hasta, p_grupo)` | Km por vida y por mm de las bajas, por marca, modelo, motivo o vida (RN-27) |
+| `calidad_de_datos(p_cliente_id, p_dias)` | Datos que faltan o son dudosos |
+
+Errores: 22023 (argumento o campo no admitido) y 42501.
+
+## AI.3 Precio de referencia y reporte de período
+- `precios_referencia (cliente_id PK, monto, moneda, updated_by, updated_at)`: RLS, `select` para `admin` y para el perfil global de su cliente; sin escritura directa. Auditada.
+- `precio_referencia_fijar(p_cliente_id, p_monto, p_moneda)` (`security definer`): solo el perfil global (`sucursal_autorizar_gestion`). Monto nulo borra. 23514 si no es mayor que 0, supera 9999999999 o la moneda no es válida; P0002 si el cliente no existe. Moneda por defecto, la del cliente.
+- `reporte_periodo(p_cliente_id, p_tipo, p_periodo)` (`security definer`, porque agrega costos): `mensual` con `AAAA-MM` o `trimestral` con `AAAA-T1` a `T4`. Solo `admin` y el perfil global de ese cliente (42501); 22023 con tipo o período inválido. `reporte_periodo_datos` es interna, sin ejecución para `authenticated`.
+
+Definiciones:
+- **Km por mm**: suma de km sobre suma de mm entre la primera y la última medición con odómetro de cada neumático, en la misma posición y vehículo, dentro del período, con km y mm mayores que 0.
+- **Costos**: lo gastado en el período por moneda y concepto (compra de neumáticos, cargas de costo y eventos con costo); montar no repite la compra.
+- **CPK y costo por mm**: sobre las bajas del período con costo en una sola moneda y km confiables; el costo por mm exige además profundidad inicial, vida 0 y última huella.
+- **Renovadas**: recauchutados recibidos. **Porcentaje de renovación**: renovadas sobre renovadas más nuevas ingresadas.
+- **Ahorro**: por cada renovada con costo en la moneda de referencia, precio de referencia menos costo del recauchutado. Sin precio, motivo `sin_precio_referencia`.
+- **Top**: 5 marcas y modelos por km por mm.
+- **Moneda heredada**: `eventos_neumatico.costo` y `neumaticos.precio_unidad`, que no guardan moneda, se toman como `UYU`, igual que en `20261117000000_costos_cpk.sql`. En producción no hay datos de ese tipo al 2026-11-28.
+
+## AI.4 Memoria
+- `asistente_memoria (id, cliente_id, tipo, texto, estado, origen, autor_id, autor, creada_at, editada_at, usada_at, vence_at)`: tipo `vocabulario`, `preferencia`, `criterio` o `reporte_favorito`; texto de 3 a 300; estado `activa` o `borrada`.
+- `asistente_memoria_historial`: acción (`crear`, `editar`, `borrar`, `restaurar`), valores anteriores, origen, actor y fecha.
+- RLS: `admin` ve todo; los perfiles de un cliente, lo de su cliente. Solo `select`; se escribe por RPC. Auditada, salvo `usada_at`.
+- `asistente_memoria_guardar`, `_borrar` (una o todas), `_restaurar` y `_usar` (hasta 50 ids): `admin` o cualquier perfil del cliente (global o sucursal); resto 42501. Hasta 50 entradas activas (54000), repetida 23505, inexistente P0002.
+- `asistente_memoria_rechazo(texto)` devuelve el motivo (`precios_o_costos`, `datos_personales`, `claves`, `instrucciones`) y el alta lo rechaza con 23514. Filtra lo detectable; el riesgo residual está aceptado (docs/24 §6.1).
+
+## AI.5 Pruebas
+- SQL: `tests/sql/t_122_asistente_ampliacion.sql` (flota que supera los topes, roles, reportes, precio y memoria). Ajustes en `t_96`, `t_120` y `concurrencia_asistente_cuota.sh`. `tests/sql/run.sh` aplica la migración dos veces.
+- E2E: `tests/e2e/specs/asistente.mjs`, con la API real y el JWT de cada rol.
+
+## AI.6 Riesgos de despliegue
+- **Orden.** Migración aplicada y verificada, después la fusión del front y después la función `asistente-reportes` (docs/11 §9).
+- **Intervalo.** El panel nuevo contra la función anterior no muestra informes: desplegar la función junto con la fusión.
+
+## AJ.1 Inspecciones, vehículos inspeccionados y búsqueda por número (`20261221000000`, `20261221010000`; aplicadas el 2026-12-21)
+
+- **Tabla `revisiones_medicion`** (`cliente_id`, `vehiculo_id`, `fecha`, `revisada_por`, `revisada_at`; única por vehículo y fecha). RLS: el equipo Neumet y la empresa leen (la sucursal, solo sus vehículos); sin escritura directa.
+- **`inspecciones_dia(cliente, fecha, sucursal)`** (`SECURITY INVOKER`): por vehículo medido ese día, cada posición por huella mínima contra la medición anterior de la misma cubierta, y km por odómetro. Sin fecha, el último día anterior a hoy con mediciones. Una marca anterior a la última medición del día no cuenta.
+- **`inspeccion_revisar(vehiculo, fecha, revisada)`** (`SECURITY DEFINER`, `neumatico_autorizar_vehiculo`): administrador de empresa y sucursal; el resto, 42501.
+- **`vehiculos_inspeccionados(cliente, mes, pagina, por_pagina, sucursal)`** (`SECURITY INVOKER`; `authenticated` y `service_role`): un vehículo por fila; lo usan el panel y la API.
+- **`api_vehiculo_por_identificador(cliente, texto)`** (solo `service_role`): matrícula y, si no hay, número de coche. La usan `api_guardar_montaje` y `api_obtener_montaje` (que además devuelve `tipo_ruedas`).
+- **Pruebas:** `tests/sql/t_123_inspecciones.sql`, `tests/e2e/specs/trabajos.mjs`.
+- **Límites:** hora de Montevideo para todas las empresas; una inspección es un día, no una sesión de medición.
+
+## AK.1 Rendimiento de `plan_de_trabajo` (`20261222000000`; aplicada el 2026-12-22)
+«Trabajos › Esta semana» no cargaba: la función superaba el `statement_timeout` de 8 s del rol `authenticated` (25 s con 85 vehículos). Los parámetros de una función SQL no se conocen al planificar, la base estimaba una sola fila y recalculaba `v_estado_neumaticos` una vez por vehículo. Ahora la vista se materializa una vez antes de unirla con `vehiculos`. Firma, resultado y permisos no cambian.
+
+Prueba: `t_124` (90 vehículos 6x2, límite de 5 s; también filtro por sucursal, por vehículo y usuario de sucursal). Falla sin la migración. Regla para las funciones que unan una vista de estado con otra tabla: medirlas con una flota de tamaño real y con el rol del usuario.
+
+## AL.1 Parque y seguimiento de montados (`20261222010000`; aplicada el 2026-12-22)
+Dos funciones de solo lectura, `SECURITY INVOKER` (la RLS decide el alcance), con `execute` para `authenticated` y sin acceso para `anon`.
+- **`parque_neumaticos(cliente, sucursal)`**: cantidades por grupo (`montados`: en un vehículo activo; `stock`; `bajas`), marca y `recauchutado`. La usa Inicio.
+- **`seguimiento_montados(cliente, sucursal, vehiculo)`**: un objeto por neumático montado con huellas, umbral de retiro, km (`v_km_cubierta`), si la última medición está en revisión y si se recauchutó en la plataforma. La proyección se calcula en `domain/seguimiento.js`.
+- **Regla única de «recauchutado»:** `vida >= 1` o condición `recauchutado`.
+- **Proyección:** `km por mm = km de la vida actual / (inicial − mínima actual)`; `restantes = km por mm × max(0, mínima − umbral)`. No se proyecta (y se dice qué falta) sin odómetro, sin profundidad inicial, sin desgaste medible, con la medición en revisión, en el auxilio, ni en un recauchutado con km de vidas anteriores.
+- **Pruebas:** `tests/sql/t_125_parque_y_seguimiento.sql` (90 vehículos, cada rol, límite de 8 s), `tests/unit/seguimiento.test.mjs`, `tests/e2e/specs/parque.mjs`.
+- **Límites:** el usuario de sucursal no ve el stock sin vehículo. La pantalla muestra 100 filas del informe; el CSV y el imprimible, todas.
+
+## AM.1 Quema editable cuando está vacía (`20261222020000`; aplicada el 2026-12-22)
+`stock_cubierta_editar` admite la clave `numero_quema` solo si el neumático no tiene una (los importados llegaron sin ella): hasta 40 caracteres, única por cliente sin distinguir mayúsculas; cargada, no se cambia (22023). Mismos permisos que antes; el cambio queda en `audit_log`.
+Prueba: `tests/sql/t_126_quema_editable.sql`.
+
+
+## AN.1 Profundidad inicial al montar o cambiar (`20261223000000`; pendiente de aplicar)
+`neumatico_montar` y `neumatico_cambiar` admiten en `p_nuevo` la clave opcional `profundidad_inicial_mm` (número, 0,1 a 30, un decimal; validada con `stock_compra_validar`; fuera de rango o texto, 22023). Se guarda en el neumático ingresado a mano; uno del stock conserva la suya. Firmas y permisos no cambian y el panel anterior sigue funcionando.
+- **Orden:** migración aplicada y verificada, después el front (`neumatico_montar` rechaza claves desconocidas).
+- **Pruebas:** `tests/sql/t_127_mm_iniciales_al_montar.sql`, `tests/e2e/specs/montar-neumaticos.mjs` y `taller.mjs`.

@@ -38,6 +38,7 @@ if [ -n "${TEST_PG_URL:-}" ]; then
   # Sustituye la base del URL por la temporal.
   CONN="${TEST_PG_URL%/*}/$DB"
   PSQL=(psql "$CONN")
+  DB_URL="$CONN"
 elif BIN="$(find_bin)"; then
   export PATH="$BIN:$PATH"
   DATA="$WORK/data"; SOCK="$WORK/s"; mkdir -p "$SOCK"
@@ -47,6 +48,7 @@ elif BIN="$(find_bin)"; then
   CLEANUP+=("pg_ctl -D '$DATA' -m immediate stop >/dev/null 2>&1")
   createdb -h "$SOCK" -U postgres neumet_test
   PSQL=(psql -h "$SOCK" -U postgres neumet_test)
+  DB_URL="postgresql://postgres@localhost/neumet_test?host=$SOCK"
 elif command -v docker >/dev/null 2>&1; then
   CID="$(docker run -d --rm -e POSTGRES_PASSWORD=pw -p 127.0.0.1:0:5432 postgres:16)"
   CLEANUP+=("docker stop '$CID' >/dev/null 2>&1")
@@ -55,6 +57,7 @@ elif command -v docker >/dev/null 2>&1; then
   until docker exec "$CID" pg_isready -U postgres >/dev/null 2>&1; do sleep 1; done
   sleep 2
   PSQL=(psql -h 127.0.0.1 -p "$PORT" -U postgres postgres)
+  DB_URL="postgresql://postgres@127.0.0.1:$PORT/postgres"
 else
   echo "No hay Postgres disponible: ni TEST_PG_URL, ni initdb/pg_ctl, ni docker." >&2
   echo "Los tests SQL están listos en tests/sql; instala postgresql y reintenta." >&2
@@ -153,6 +156,108 @@ echo "== migración de alerta crítica (1/2)"
 PGOPTIONS="-c client_min_messages=warning" run -1 -f "$MIG/20261118500000_alerta_critica.sql"
 echo "== migración de alerta crítica (2/2: idempotencia)"
 PGOPTIONS="-c client_min_messages=warning" run -1 -f "$MIG/20261118500000_alerta_critica.sql"
+echo "== migración de administración de empresa (1/2)"
+PGOPTIONS="-c client_min_messages=warning" run -1 -f "$MIG/20261119000000_admin_empresa.sql"
+echo "== migración de administración de empresa (2/2: idempotencia)"
+PGOPTIONS="-c client_min_messages=warning" run -1 -f "$MIG/20261119000000_admin_empresa.sql"
+echo "== migración de uso mensual por cliente (1/2)"
+PGOPTIONS="-c client_min_messages=warning" run -1 -f "$MIG/20261119500000_uso_cliente_mensual.sql"
+echo "== migración de uso mensual por cliente (2/2: idempotencia)"
+PGOPTIONS="-c client_min_messages=warning" run -1 -f "$MIG/20261119500000_uso_cliente_mensual.sql"
+echo "== migración del precio mensual por RPC (1/2)"
+PGOPTIONS="-c client_min_messages=warning" run -1 -f "$MIG/20261120000000_precio_mensual_rpc.sql"
+echo "== migración del precio mensual por RPC (2/2: idempotencia)"
+PGOPTIONS="-c client_min_messages=warning" run -1 -f "$MIG/20261120000000_precio_mensual_rpc.sql"
+echo "== migración C2: cerrar escrituras del equipo Neumet (1/2)"
+PGOPTIONS="-c client_min_messages=warning" run -1 -f "$MIG/20261120500000_cerrar_escrituras_neumet.sql"
+echo "== migración C2: cerrar escrituras del equipo Neumet (2/2: idempotencia)"
+PGOPTIONS="-c client_min_messages=warning" run -1 -f "$MIG/20261120500000_cerrar_escrituras_neumet.sql"
+echo "== migración API crea vehículo (1/2)"
+PGOPTIONS="-c client_min_messages=warning" run -1 -f "$MIG/20261121000000_api_crea_vehiculo.sql"
+echo "== migración API crea vehículo (2/2: idempotencia)"
+PGOPTIONS="-c client_min_messages=warning" run -1 -f "$MIG/20261121000000_api_crea_vehiculo.sql"
+echo "== migración distribución del vehículo (1/2)"
+PGOPTIONS="-c client_min_messages=warning" run -1 -f "$MIG/20261122000000_distribucion_vehiculo.sql"
+echo "== migración distribución del vehículo (2/2: idempotencia)"
+PGOPTIONS="-c client_min_messages=warning" run -1 -f "$MIG/20261122000000_distribucion_vehiculo.sql"
+echo "== migración categorías de desgaste (1/2)"
+PGOPTIONS="-c client_min_messages=warning" run -1 -f "$MIG/20261123000000_categorias_desgaste.sql"
+echo "== migración categorías de desgaste (2/2: idempotencia)"
+PGOPTIONS="-c client_min_messages=warning" run -1 -f "$MIG/20261123000000_categorias_desgaste.sql"
+echo "== migración eliminar vehículo (1/2)"
+PGOPTIONS="-c client_min_messages=warning" run -1 -f "$MIG/20261124000000_vehiculo_eliminar.sql"
+echo "== migración eliminar vehículo (2/2: idempotencia)"
+PGOPTIONS="-c client_min_messages=warning" run -1 -f "$MIG/20261124000000_vehiculo_eliminar.sql"
+echo "== migración baja sin vehículo (1/2)"
+PGOPTIONS="-c client_min_messages=warning" run -1 -f "$MIG/20261125000000_baja_sin_vehiculo.sql"
+echo "== migración baja sin vehículo (2/2: idempotencia)"
+PGOPTIONS="-c client_min_messages=warning" run -1 -f "$MIG/20261125000000_baja_sin_vehiculo.sql"
+echo "== migración auxilio sin alerta (1/2)"
+PGOPTIONS="-c client_min_messages=warning" run -1 -f "$MIG/20261125500000_auxilio_sin_alerta.sql"
+echo "== migración auxilio sin alerta (2/2: idempotencia)"
+PGOPTIONS="-c client_min_messages=warning" run -1 -f "$MIG/20261125500000_auxilio_sin_alerta.sql"
+echo "== migración cambiar distribución (1/2)"
+PGOPTIONS="-c client_min_messages=warning" run -1 -f "$MIG/20261125600000_vehiculo_cambiar_distribucion.sql"
+echo "== migración cambiar distribución (2/2: idempotencia)"
+PGOPTIONS="-c client_min_messages=warning" run -1 -f "$MIG/20261125600000_vehiculo_cambiar_distribucion.sql"
+echo "== migración huella mínima (1/2)"
+PGOPTIONS="-c client_min_messages=warning" run -1 -f "$MIG/20261126000000_huella_minima.sql"
+echo "== migración huella mínima (2/2: idempotencia)"
+PGOPTIONS="-c client_min_messages=warning" run -1 -f "$MIG/20261126000000_huella_minima.sql"
+echo "== migración auxilio y tramos de km (1/2)"
+PGOPTIONS="-c client_min_messages=warning" run -1 -f "$MIG/20261126010000_auxilio_tramos_km.sql"
+echo "== migración auxilio y tramos de km (2/2: idempotencia)"
+PGOPTIONS="-c client_min_messages=warning" run -1 -f "$MIG/20261126010000_auxilio_tramos_km.sql"
+echo "== migración odómetro obligatorio y motivos (1/2)"
+PGOPTIONS="-c client_min_messages=warning" run -1 -f "$MIG/20261126020000_odometro_motivos.sql"
+echo "== migración odómetro obligatorio y motivos (2/2: idempotencia)"
+PGOPTIONS="-c client_min_messages=warning" run -1 -f "$MIG/20261126020000_odometro_motivos.sql"
+echo "== migración ejes, dirección y alertas (1/2)"
+PGOPTIONS="-c client_min_messages=warning" run -1 -f "$MIG/20261126030000_ejes_direccion_alertas.sql"
+echo "== migración ejes, dirección y alertas (2/2: idempotencia)"
+PGOPTIONS="-c client_min_messages=warning" run -1 -f "$MIG/20261126030000_ejes_direccion_alertas.sql"
+echo "== migración disco, alineación y desgaste lateral (1/2)"
+PGOPTIONS="-c client_min_messages=warning" run -1 -f "$MIG/20261126040000_disco_alineacion.sql"
+echo "== migración disco, alineación y desgaste lateral (2/2: idempotencia)"
+PGOPTIONS="-c client_min_messages=warning" run -1 -f "$MIG/20261126040000_disco_alineacion.sql"
+echo "== migración calidad, corrección y moneda por cliente (1/2)"
+PGOPTIONS="-c client_min_messages=warning" run -1 -f "$MIG/20261126050000_calidad_moneda.sql"
+echo "== migración calidad, corrección y moneda por cliente (2/2: idempotencia)"
+PGOPTIONS="-c client_min_messages=warning" run -1 -f "$MIG/20261126050000_calidad_moneda.sql"
+echo "== migración asistente de reportes: cuota y registro (1/2)"
+PGOPTIONS="-c client_min_messages=warning" run -1 -f "$MIG/20261126090000_asistente_uso.sql"
+echo "== migración asistente de reportes: cuota y registro (2/2: idempotencia)"
+PGOPTIONS="-c client_min_messages=warning" run -1 -f "$MIG/20261126090000_asistente_uso.sql"
+echo "== migración ola 5: compra por lote, vida sin tope y semanas (1/2)"
+PGOPTIONS="-c client_min_messages=warning" run -1 -f "$MIG/20261126100000_compra_lote_vida.sql"
+echo "== migración ola 5: compra por lote, vida sin tope y semanas (2/2: idempotencia)"
+PGOPTIONS="-c client_min_messages=warning" run -1 -f "$MIG/20261126100000_compra_lote_vida.sql"
+echo "== migración asistente de reportes: ampliación (1/2)"
+PGOPTIONS="-c client_min_messages=warning" run -1 -f "$MIG/20261126110000_asistente_ampliacion.sql"
+echo "== migración asistente de reportes: ampliación (2/2: idempotencia)"
+PGOPTIONS="-c client_min_messages=warning" run -1 -f "$MIG/20261126110000_asistente_ampliacion.sql"
+echo "== migración inspecciones y revisión (1/2)"
+PGOPTIONS="-c client_min_messages=warning" run -1 -f "$MIG/20261221000000_inspecciones_revision.sql"
+echo "== migración inspecciones y revisión (2/2: idempotencia)"
+PGOPTIONS="-c client_min_messages=warning" run -1 -f "$MIG/20261221000000_inspecciones_revision.sql"
+echo "== migración inspeccionados del mes y búsqueda por número (1/2)"
+PGOPTIONS="-c client_min_messages=warning" run -1 -f "$MIG/20261221010000_inspeccionados_api.sql"
+echo "== migración inspeccionados del mes y búsqueda por número (2/2: idempotencia)"
+PGOPTIONS="-c client_min_messages=warning" run -1 -f "$MIG/20261221010000_inspeccionados_api.sql"
+echo "== migración rendimiento del plan de trabajo (1/2)"
+PGOPTIONS="-c client_min_messages=warning" run -1 -f "$MIG/20261222000000_plan_de_trabajo_rendimiento.sql"
+echo "== migración rendimiento del plan de trabajo (2/2: idempotencia)"
+PGOPTIONS="-c client_min_messages=warning" run -1 -f "$MIG/20261222000000_plan_de_trabajo_rendimiento.sql"
+echo "== migración parque y seguimiento (1/2)"
+PGOPTIONS="-c client_min_messages=warning" run -1 -f "$MIG/20261222010000_parque_y_seguimiento.sql"
+PGOPTIONS="-c client_min_messages=warning" run -1 -f "$MIG/20261222020000_quema_editable.sql"
+echo "== migración parque y seguimiento (2/2: idempotencia)"
+PGOPTIONS="-c client_min_messages=warning" run -1 -f "$MIG/20261222010000_parque_y_seguimiento.sql"
+PGOPTIONS="-c client_min_messages=warning" run -1 -f "$MIG/20261222020000_quema_editable.sql"
+echo "== migración de mm iniciales al montar (1/2)"
+PGOPTIONS="-c client_min_messages=warning" run -1 -f "$MIG/20261223000000_mm_iniciales_al_montar.sql"
+echo "== migración de mm iniciales al montar (2/2: idempotencia)"
+PGOPTIONS="-c client_min_messages=warning" run -1 -f "$MIG/20261223000000_mm_iniciales_al_montar.sql"
 
 # --- 3. Datos y aserciones ---------------------------------------------------
 echo "== fixtures"
@@ -168,4 +273,18 @@ for f in "$SQL"/t_*.sql; do
   echo "== $(basename "$f")"
   run_quiet "$f" show
 done
+# Concurrencia con dos sesiones reales (datos propios, confirmados y borrados al terminar)
+# shellcheck source=tests/sql/concurrencia_admin_empresa.sh
+source "$SQL/concurrencia_admin_empresa.sh"
+# shellcheck source=tests/sql/concurrencia_api_alta.sh
+source "$SQL/concurrencia_api_alta.sh"
+# shellcheck source=tests/sql/concurrencia_api_distribucion.sh
+source "$SQL/concurrencia_api_distribucion.sh"
+# shellcheck source=tests/sql/concurrencia_vehiculo_eliminar.sh
+source "$SQL/concurrencia_vehiculo_eliminar.sh"
+# shellcheck source=tests/sql/concurrencia_asistente_cuota.sh
+source "$SQL/concurrencia_asistente_cuota.sh"
+# Carga inicial del listado de un cliente (supabase/seed/importar-carga-inicial.mjs) contra esta base, con listado sintético
+# shellcheck source=tests/sql/importar_carga_inicial.sh
+source "$SQL/importar_carga_inicial.sh"
 echo "TODOS LOS TESTS SQL PASARON"

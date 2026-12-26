@@ -13,7 +13,7 @@
   ];
 
   function fila(vid, nom, pat, pos, prom, extra){
-    var estado = prom===null ? 'sin_datos' : prom < 5 ? 'critico' : prom < 8 ? 'bajo' : 'ok';
+    var estado = prom===null ? 'desconocido' : prom < 3 ? 'desgaste_limite' : prom < 5 ? 'mayor_desgaste' : prom < 8 ? 'poco_desgaste' : 'nuevo';
     return Object.assign({cliente_id:1,vehiculo_id:vid,vehiculo_nombre:nom,patente:pat,posicion:pos,neumatico_id:vid*100+pos,idneumatico:'N'+vid+'-'+pos,
       marca:'Michelin',modelo:'X MultiWay',vida:0,estado_montaje:'montado',
       mm1:prom,mm2:prom,mm3:prom,promedio:prom,odometro_km:null,ultima_medicion_at:prom===null?null:D(2),dias_desde_medicion:prom===null?null:2,
@@ -29,11 +29,10 @@
     fila(10,'Camión 01','AB123CD',6,12,{mm1:14,mm2:12,mm3:10.9,diferencia_huellas_mm:3.1,desgaste_irregular:true}),
     fila(10,'Camión 01','AB123CD',7,9), fila(10,'Camión 01','AB123CD',8,6.5), fila(10,'Camión 01','AB123CD',9,10), fila(10,'Camión 01','AB123CD',10,13),
     fila(12,'Unidad <Crítica>','CR0001',1,3.5,{tasa_mm_semana:0.5}), fila(12,'Unidad <Crítica>','CR0001',3,9,{tasa_mm_semana:0.4}),
-    fila(14,'Tractor 16','ZZ999YY',1,12), fila(14,'Tractor 16','ZZ999YY',3,10,{tasa_mm_semana:0.5}), fila(14,'Tractor 16','ZZ999YY',99,11)
+    fila(14,'Tractor 16','ZZ999YY',1,12), fila(14,'Tractor 16','ZZ999YY',3,7.97,{tasa_mm_semana:0.5}), fila(14,'Tractor 16','ZZ999YY',99,2.0,{tasa_mm_semana:0.6,desgaste_irregular:true,diferencia_huellas_mm:3})
   ];
   var alertas = [
-    {cliente_id:1,vehiculo_id:10,vehiculo_nombre:'Camión 01',patente:'AB123CD',posicion:3,tipo:'critico',severidad:3,valor:4.2,mensaje:'Neumático crítico: 4.2 mm (límite 5 mm)',ultima_medicion_at:D(2)},
-    {cliente_id:1,vehiculo_id:10,vehiculo_nombre:'Camión 01',patente:'AB123CD',posicion:6,tipo:'desgaste_irregular',severidad:2,valor:3.1,mensaje:'Desgaste irregular: 3.1 mm entre huellas (máx. 2 mm)',ultima_medicion_at:D(2)}
+    {cliente_id:1,vehiculo_id:10,vehiculo_nombre:'Camión 01',patente:'AB123CD',posicion:4,tipo:'limite',severidad:3,valor:2.5,mensaje:'Desgaste límite: 2,5 mm (umbral 3 mm)',ultima_medicion_at:D(2)}
   ];
   var eventos = [
     {id:1,cliente_id:1,vehiculo_id:10,neumatico_id:1003,idneumatico:'N10-3',tipo:'rotacion',posicion_origen:4,posicion_destino:3,odometro_km:120000,notas:'Rotación <programada>',created_at:D(30)},
@@ -54,7 +53,7 @@
       mediciones.push({id:f.posicion*100+k, medicion_id:f.posicion*100+k, estado_montaje:'montado', posicion_actual:f.posicion, vehiculo_id:10, cliente_id:1, posicion:f.posicion, mm1:mm+0.2, mm2:mm, mm3:mm-0.2, promedio:mm, created_at:D(k*7+2)});
     }
   });
-  // Cubiertas del stock del cliente 1 (neumáticos sin vehículo): las ofrece el cambio de neumático al perfil global y al admin.
+  // Neumáticos del stock del cliente 1 (neumáticos sin vehículo): las ofrece el cambio de neumático al perfil global y al admin.
   neumaticos.push(
     {id:3101,vehiculo_id:null,cliente_id:1,posicion:null,numero_quema:'S-001',marca:'Michelin',modelo:'X Multi Z',condicion:'nuevo',sucursal_id:1,estado:'almacenado'},
     {id:3102,vehiculo_id:null,cliente_id:1,posicion:null,numero_quema:'S-002',marca:'Pirelli',modelo:null,condicion:'usado',sucursal_id:null,estado:'almacenado'},
@@ -84,7 +83,20 @@
   var T = {vehiculos:veh, v_km_cubierta:kmcub, v_costo_cubierta:costocub, v_estado_neumaticos:estado, v_alertas:alertas, eventos_neumatico:eventos, mediciones:mediciones.concat(observadas), v_mediciones_neumatico:mediciones, neumaticos:neumaticos};
   var fx = window.__vehFx = { queries: [], T: T }; // T: datos mutables (los usa montar.fixture.js)
 
+  // Control de respuestas para las pruebas de concurrencia (vehiculo.flow.js): retenidas[i] suelta la i-ésima consulta de
+  // v_estado_neumaticos mientras `retener` esté activo; fallarVehiculos hace fallar la carga de vehiculos.
+  fx.retener = false; fx.retenidas = []; fx.fallarVehiculos = false;
+  fx.soltar = function(i){ var r = fx.retenidas[i]; if(r){ fx.retenidas[i] = null; r(); } };
   function Q(table){
+    var q = Q0(table);
+    var th = q.then;
+    if(table === 'vehiculos' && fx.fallarVehiculos) q.then = function(res, rej){ return Promise.resolve({data: null, error: {message: 'red caída'}}).then(res, rej); };
+    if(table === 'v_estado_neumaticos' && fx.retener) q.then = function(res, rej){
+      return new Promise(function(liberar){ fx.retenidas.push(liberar); }).then(function(){ return th.call(q, res, rej); });
+    };
+    return q;
+  }
+  function Q0(table){
     var rows = T[table].slice(), rng = null, single = false, tag = '';
     var q = {
       select:function(){ return q; }, order:function(){ return q; }, limit:function(){ return q; }, not:function(){ return q; },
@@ -108,7 +120,8 @@
   var base = window.supabase.createClient;
   window.supabase.createClient = function(){
     var c = base.apply(this, arguments), from = c.from, rpc = c.rpc;
-    c.from = function(t){ return T[t] ? Q(t) : from(t); };
+    // Cuántas veces se consultó cada tabla (las pruebas detectan así que el detalle se recargó)
+    c.from = function(t){ var cf = window.__cicloFx; if(cf) cf.lecturas[t] = (cf.lecturas[t] || 0) + 1; return T[t] ? Q(t) : from(t); };
     c.rpc = function(name, args){
       if(name !== 'medicion_invalidar' && name !== 'medicion_revalidar') return rpc.apply(c, arguments);
       fx.calRpcs.push({name: name, args: args});
